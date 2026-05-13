@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import calendar
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -66,7 +67,7 @@ def _render_hora_dia(mhd_sub: pd.DataFrame, chart_key: str) -> pd.DataFrame:
     )
     fig_hm.update_traces(
         text=texto_pct, texttemplate="%{text}",
-        textfont=dict(size=13),
+        textfont=dict(size=15),
         hovertemplate="Dia: %{x}<br>Faixa: %{y}<br>Participação: %{text}<extra></extra>",
     )
     fig_hm.update_layout(
@@ -96,8 +97,17 @@ def _render_hora_dia(mhd_sub: pd.DataFrame, chart_key: str) -> pd.DataFrame:
     return pivot_pct
 
 
-def _render_dia_mes_heatmap(df_sub: pd.DataFrame, chart_key: str) -> None:
-    """Heatmap Faixa Hora (linhas) × Dia do Mês 1-31 (colunas) + tabela de contagens."""
+def _render_dia_mes_heatmap(
+    df_sub: pd.DataFrame,
+    chart_key: str,
+    ano: int | None = None,
+    mes: int | None = None,
+) -> None:
+    """Heatmap Faixa Hora (linhas) × Dia do Mês 1-31 (colunas).
+
+    Quando ano/mes são informados, realça sábados (azul claro) e domingos
+    (azul médio) com retângulos verticais e anotação no rótulo do eixo.
+    """
     FAIXAS = ["00:00", "00:01–06:00", "06:01–12:00", "12:01–18:00", "18:01–23:59"]
     pivot = (
         df_sub.groupby(["DIA_MES", "FAIXA_HORA"], observed=True)["N"].sum()
@@ -120,19 +130,53 @@ def _render_dia_mes_heatmap(df_sub: pd.DataFrame, chart_key: str) -> None:
         labels=dict(x="Dia do mês", y="Faixa de hora", color="Ocorrências"),
     )
     fig.update_traces(
-        textfont=dict(size=11),
+        textfont=dict(size=14),
         hovertemplate="Faixa %{y} · Dia %{x}<br>Ocorrências: %{z}<extra></extra>",
     )
+
+    # Calcula realce de fins de semana quando ano/mes são fornecidos
+    tick_labels: list[str] = []
+    shapes: list[dict] = []
+    for d in range(1, 32):
+        try:
+            wd = calendar.weekday(ano, mes, d) if (ano and mes) else -1
+        except ValueError:
+            wd = -1
+        x_pos = d - 1  # imshow posiciona dia d no índice d-1
+        if wd == 5:  # sábado
+            tick_labels.append(f"<b>{d}<br>sáb</b>")
+            shapes.append(dict(
+                type="rect", xref="x", yref="y",
+                x0=x_pos - 0.5, x1=x_pos + 0.5,
+                y0=-0.5, y1=len(FAIXAS) - 0.5,
+                fillcolor="rgba(147, 197, 253, 0.30)",
+                line=dict(color="rgba(59, 130, 246, 0.45)", width=1),
+                layer="above",
+            ))
+        elif wd == 6:  # domingo
+            tick_labels.append(f"<b>{d}<br>dom</b>")
+            shapes.append(dict(
+                type="rect", xref="x", yref="y",
+                x0=x_pos - 0.5, x1=x_pos + 0.5,
+                y0=-0.5, y1=len(FAIXAS) - 0.5,
+                fillcolor="rgba(99, 102, 241, 0.20)",
+                line=dict(color="rgba(99, 102, 241, 0.45)", width=1),
+                layer="above",
+            ))
+        else:
+            tick_labels.append(f"<b>{d}</b>")
+
     fig.update_layout(
-        height=280,
+        height=320,
         margin=dict(l=10, r=10, t=10, b=10),
         coloraxis_colorbar=dict(title="N"),
+        shapes=shapes,
     )
     fig.update_xaxes(
         side="top",
         tickmode="array",
         tickvals=list(range(31)),
-        ticktext=[f"<b>{d}</b>" for d in range(1, 32)],
+        ticktext=tick_labels,
     )
     fig.update_yaxes(
         tickmode="array",
@@ -177,27 +221,24 @@ serie_f = serie.loc[mask]
 
 
 # =========================================================================
-# 1) Evolução mensal — UMA LINHA POR INDICADOR (top 5)
+# 1) Evolução mensal — até 5 indicadores
 # =========================================================================
-# Se o usuário filtrou naturezas, usamos até 5 dentre as selecionadas;
-# senão, top 5 do próprio período.
-if f.naturezas:
-    # Rank dentre as escolhidas, limitado a 5.
-    rank = (
-        serie_f.groupby("NATUREZA_APURADA")["N"].sum()
-        .sort_values(ascending=False).head(5)
-    )
-else:
-    rank = (
-        serie_f.groupby("NATUREZA_APURADA")["N"].sum()
-        .sort_values(ascending=False).head(5)
-    )
+rank = (
+    serie_f.groupby("NATUREZA_APURADA")["N"].sum()
+    .sort_values(ascending=False).head(5)
+)
 top5 = rank.index.tolist()
 
 c1, c2 = st.columns([3, 2])
 
 with c1:
-    st.subheader("Evolução mensal — top 5 indicadores")
+    st.subheader("Evolução mensal")
+    if f.naturezas and len(f.naturezas) > 5:
+        st.caption(
+            f"ℹ️ Você selecionou **{len(f.naturezas)} indicadores** — o gráfico exibe "
+            f"os **5 de maior volume** no período. Reduza a seleção para visualizar "
+            f"outros indicadores."
+        )
     if not top5:
         st.info("Sem dados no período filtrado.")
         ts_total = pd.Series(dtype="float64")
@@ -235,10 +276,42 @@ with c1:
             fig.update_traces(texttemplate="%{text:,}", textposition="outside")
             fig.update_layout(showlegend=False)
         else:
+            # Agrega em décadas de 10 dias usando dia_mes (dias 1-10, 11-20, 21-31)
+            _dm_ev = data.dia_mes()
+            if not _dm_ev.empty:
+                _dm_mask = f.mask_date(_dm_ev) & f.mask_natureza(_dm_ev) & f.mask_dp(_dm_ev)
+                _dm_top = _dm_ev.loc[_dm_mask]
+                _dm_top = _dm_top[_dm_top["NATUREZA_APURADA"].isin(top5)].copy()
+            else:
+                _dm_top = pd.DataFrame()
+
+            if not _dm_top.empty:
+                _dm_top["_dec"] = _dm_top["DIA_MES"].apply(
+                    lambda d: 1 if d <= 10 else (11 if d <= 20 else 21)
+                )
+                _dm_top["DATA"] = pd.to_datetime(
+                    _dm_top["ANO"].astype(str) + "-"
+                    + _dm_top["MES"].astype(str).str.zfill(2) + "-"
+                    + _dm_top["_dec"].astype(str).str.zfill(2),
+                    errors="coerce",
+                )
+                plot_data = (
+                    _dm_top.groupby(["DATA", "NATUREZA_APURADA"], observed=True)["N"]
+                    .sum().reset_index().sort_values("DATA")
+                )
+                plot_data["NATUREZA_APURADA"] = pd.Categorical(
+                    plot_data["NATUREZA_APURADA"], categories=top5, ordered=True,
+                )
+                x_label = "Década (10 dias)"
+            else:
+                plot_data = serie_top
+                x_label = "Mês"
+
+            pal = px.colors.qualitative.Set2
             fig = px.line(
-                serie_top, x="DATA", y="N", color="NATUREZA_APURADA",
-                color_discrete_sequence=px.colors.qualitative.Set2,
-                labels={"DATA": "Mês", "N": "Ocorrências",
+                plot_data, x="DATA", y="N", color="NATUREZA_APURADA",
+                color_discrete_sequence=pal,
+                labels={"DATA": x_label, "N": "Ocorrências",
                         "NATUREZA_APURADA": "Indicador"},
                 markers=True,
             )
@@ -246,19 +319,24 @@ with c1:
                 mode="lines+markers",
                 connectgaps=True,
                 line=dict(width=2.5, shape="spline", smoothing=1.3),
-                marker=dict(size=7),
+                marker=dict(size=5),
             )
-            # Linha de tendência linear sobre a soma dos top 5
-            ts_trend = serie_top.groupby("DATA")["N"].sum().sort_index()
-            if len(ts_trend) >= 2:
-                x_num = np.arange(len(ts_trend))
-                coef = np.polyfit(x_num, ts_trend.values, 1)
+            # Linha de tendência linear por indicador (cor + linha pontilhada)
+            for i, nat in enumerate(top5):
+                nat_d = (
+                    plot_data[plot_data["NATUREZA_APURADA"] == nat]
+                    .sort_values("DATA").dropna(subset=["DATA"])
+                )
+                if len(nat_d) < 2:
+                    continue
+                x_num = np.arange(len(nat_d))
+                coef = np.polyfit(x_num, nat_d["N"].values, 1)
                 fig.add_scatter(
-                    x=ts_trend.index,
+                    x=nat_d["DATA"],
                     y=np.polyval(coef, x_num),
                     mode="lines",
-                    name="Tendência (soma top 5)",
-                    line=dict(color="#6b7280", width=2, dash="dash"),
+                    name=f"Tend. {nat[:28]}",
+                    line=dict(color=pal[i % len(pal)], width=1.5, dash="dot"),
                     showlegend=True,
                 )
             fig.update_xaxes(dtick=10 * 24 * 60 * 60 * 1000, tickformat="%d/%m/%Y")
@@ -452,7 +530,7 @@ st.subheader("Matriz temática — Dia do Mês × Faixa Hora")
 st.caption(
     "Heatmap cruzando o **dia do mês** (1–31) com a **faixa horária**, "
     "mostrando a contagem bruta de ocorrências em cada célula. "
-    "Use o controle deslizante para navegar entre os meses do período filtrado. "
+    "Uma matriz é gerada para cada mês do período selecionado. "
     "Quando múltiplas naturezas estão selecionadas, cada aba mostra uma natureza. "
     "Requer `dia_mes.parquet` — rode `python pipeline/aggregate_dia_mes.py`."
 )
@@ -475,35 +553,30 @@ else:
         meses_disp = sorted(set(
             zip(dm_f["ANO"].astype(int), dm_f["MES"].astype(int))
         ))
-        mes_labels = [f"{m:02d}/{a}" for a, m in meses_disp]
+        nats_dm = [n for n in (f.naturezas or []) if n in dm_f["NATUREZA_APURADA"].unique()]
 
-        if len(meses_disp) == 1:
-            sel_label = mes_labels[0]
-            st.caption(f"Mês: **{sel_label}**")
-        else:
-            sel_label = st.select_slider(
-                "Mês",
-                options=mes_labels,
-                value=mes_labels[-1],
-                key="dm_mes_slider",
-            )
+        for idx, (sel_ano, sel_mes_num) in enumerate(meses_disp):
+            mes_label = f"{sel_mes_num:02d}/{sel_ano}"
+            st.markdown(f"#### {mes_label}")
+            dm_mes = dm_f[
+                (dm_f["ANO"].astype(int) == sel_ano)
+                & (dm_f["MES"].astype(int) == sel_mes_num)
+            ]
 
-        sel_idx   = mes_labels.index(sel_label)
-        sel_ano, sel_mes_num = meses_disp[sel_idx]
-        dm_mes = dm_f[
-            (dm_f["ANO"].astype(int) == sel_ano)
-            & (dm_f["MES"].astype(int) == sel_mes_num)
-        ]
+            if len(nats_dm) >= 2:
+                tabs_dm = st.tabs([n[:45] for n in nats_dm])
+                for tab, nat in zip(tabs_dm, nats_dm):
+                    with tab:
+                        _render_dia_mes_heatmap(
+                            dm_mes[dm_mes["NATUREZA_APURADA"] == nat],
+                            chart_key=f"dm_{nat}_{mes_label}_{idx}",
+                            ano=sel_ano, mes=sel_mes_num,
+                        )
+            else:
+                _render_dia_mes_heatmap(
+                    dm_mes, chart_key=f"dm_all_{mes_label}_{idx}",
+                    ano=sel_ano, mes=sel_mes_num,
+                )
 
-        nats_dm = [n for n in (f.naturezas or []) if n in dm_mes["NATUREZA_APURADA"].unique()]
-
-        if len(nats_dm) >= 2:
-            tabs_dm = st.tabs([n[:45] for n in nats_dm])
-            for tab, nat in zip(tabs_dm, nats_dm):
-                with tab:
-                    _render_dia_mes_heatmap(
-                        dm_mes[dm_mes["NATUREZA_APURADA"] == nat],
-                        chart_key=f"dm_{nat}_{sel_label}",
-                    )
-        else:
-            _render_dia_mes_heatmap(dm_mes, chart_key=f"dm_all_{sel_label}")
+            if idx < len(meses_disp) - 1:
+                st.divider()
