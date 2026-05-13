@@ -7,6 +7,7 @@ caso contrário, texto analítico baseado em regras.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 from datetime import datetime
@@ -201,6 +202,306 @@ def gather(f: GlobalFilters) -> dict:
     }
 
 
+_PROCESSED_PATH = (
+    __import__("pathlib").Path(__file__).resolve().parents[2]
+    / "data" / "processed" / "sp_dados_criminais"
+)
+
+# Colunas lidas do parquet — evita carregar lat/lon/texto livre desnecessários
+_QUIZ_COLS = [
+    "NOME_MUNICIPIO", "NATUREZA_APURADA", "ANO_ESTATISTICA", "MES_ESTATISTICA",
+    "NOME_DELEGACIA", "NOME_SECCIONAL", "BAIRRO",
+    "DESCR_TIPOLOCAL", "DESC_PERIODO", "DESCR_CONDUTA",
+]
+
+
+def _load_processed_sp() -> pd.DataFrame:
+    """Lê todos os parquets de data/processed filtrados para SP-Capital.
+
+    Usa pyarrow.dataset para varredura lazy (sem carregar tudo em RAM de uma vez).
+    Retorna DataFrame vazio se o diretório não existir (ambiente Cloud sem full data).
+    """
+    if not _PROCESSED_PATH.exists():
+        return pd.DataFrame()
+
+    import pyarrow.dataset as ds  # type: ignore
+
+    cols_existentes = None
+    try:
+        dataset = ds.dataset(str(_PROCESSED_PATH), format="parquet", partitioning="hive")
+        # Lê apenas as colunas necessárias; ignora colunas ausentes em parquets antigos
+        schema_cols = [c for c in _QUIZ_COLS if c in dataset.schema.names]
+        tbl = dataset.to_table(columns=schema_cols)
+        df = tbl.to_pandas()
+    except Exception:
+        return pd.DataFrame()
+
+    if df.empty:
+        return df
+
+    # Filtra SP-Capital
+    if "NOME_MUNICIPIO" in df.columns:
+        nm = df["NOME_MUNICIPIO"].astype("string").str.strip().str.upper()
+        aliases = {"SAO PAULO", "S.PAULO", "S. PAULO"}
+        df = df[nm.isin(aliases)].copy()
+
+    return df
+
+
+def _load_celulares_stats() -> dict:
+    """Carrega e resume o agregado de celulares subtraídos para o quiz.
+
+    Usa data/aggregates/por_celulares.parquet (o mesmo que a aba Subtraídos).
+    Retorna dict vazio se o arquivo não existir.
+    """
+    import pyarrow.parquet as pq  # type: ignore
+
+    cel_path = _data.AGG / "por_celulares.parquet"
+    if not cel_path.exists():
+        return {}
+
+    try:
+        tbl = pq.read_table(str(cel_path), columns=["ANO", "MES", "RUBRICA", "MARCA_OBJETO", "N"])
+        df = tbl.to_pandas()
+    except Exception:
+        return {}
+
+    if df.empty:
+        return {}
+
+    rub = df["RUBRICA"].astype("string").str.upper().str.strip()
+    df_furto = df[rub.str.startswith("FURTO")]
+    df_roubo = df[rub.str.startswith("ROUBO")]
+
+    por_ano_furto = df_furto.groupby("ANO")["N"].sum().sort_index()
+    por_ano_roubo = df_roubo.groupby("ANO")["N"].sum().sort_index()
+
+    # Último mês disponível por ano (detecta ano parcial)
+    ultimo_mes: dict[int, int] = {}
+    if "MES" in df.columns:
+        for ano in df["ANO"].dropna().unique():
+            m = df.loc[df["ANO"] == ano, "MES"].dropna()
+            if not m.empty:
+                ultimo_mes[int(ano)] = int(m.max())
+
+    # Top marcas (normaliza case)
+    df_fr = pd.concat([df_furto, df_roubo])
+    top_marcas = (
+        df_fr.groupby(df_fr["MARCA_OBJETO"].str.strip().str.title())["N"]
+        .sum().sort_values(ascending=False).head(10)
+    )
+
+    return {
+        "por_ano_furto":  por_ano_furto.to_dict(),
+        "por_ano_roubo":  por_ano_roubo.to_dict(),
+        "ultimo_mes":     ultimo_mes,
+        "top_marcas":     top_marcas.to_dict(),
+        "anos":           sorted(df["ANO"].dropna().unique().astype(int).tolist()),
+    }
+
+
+def gather_full() -> dict:
+    """Lê TODOS os registros de data/processed e monta contexto rico para o Quiz.
+
+    Lê os parquets brutos (particionados por ANO/MES), filtra SP-Capital e
+    computa estatísticas detalhadas: por natureza, por ano, YoY, top delegacias,
+    top bairros, tipo de local, período do dia.
+
+    Se data/processed não existir (ambiente Cloud), usa os agregados como fallback.
+    """
+    df = _load_processed_sp()
+
+    # ── fallback: usa agregados quando o processado completo não está disponível ──
+    if df.empty:
+        serie = _data.serie_contextual(None)
+        if serie.empty:
+            return {
+                "filtros": None,
+                "escopo_label": "SP-Capital (base completa)",
+                "periodo_label": "N/D",
+                "anos_unicos": [],
+                "serie_f": pd.DataFrame(),
+                "serie_total": pd.DataFrame(),
+                "total_periodo": 0,
+                "total_periodo_anterior": 0,
+                "ultimo_ano": 0,
+                "delta_yoy": 0.0,
+                "nat_counts": pd.DataFrame(columns=["NATUREZA_APURADA", "N"]),
+                "yoy_df": pd.DataFrame(),
+                "dp_rank": pd.DataFrame(),
+                "dp_all": pd.DataFrame(),
+                "pontos_f": pd.DataFrame(),
+                "dp_map_center": {"lat": -23.5505, "lon": -46.6333, "zoom": 10},
+                "mhd_f": pd.DataFrame(),
+                "dia_mes_f": pd.DataFrame(),
+                "evol_anual": pd.DataFrame(),
+                "d_prev_ini": None,
+                "d_prev_fim": None,
+                "extra": {},
+            }
+        # Fallback: agrega da série pré-computada
+        df_agg = serie.rename(columns={"ANO": "ANO_ESTATISTICA", "MES": "MES_ESTATISTICA"})
+        total = int(df_agg["N"].sum()) if "N" in df_agg else 0
+        anos_unicos = sorted(df_agg["ANO_ESTATISTICA"].dropna().unique().tolist())
+        nat_counts = (
+            df_agg.groupby("NATUREZA_APURADA", observed=True)["N"]
+            .sum().sort_values(ascending=False).reset_index()
+        )
+        evol_anual_fb = (
+            df_agg.groupby(["ANO_ESTATISTICA", "NATUREZA_APURADA"], observed=True)["N"]
+            .sum().reset_index()
+        )
+        # YoY via agregados
+        yoy_df = pd.DataFrame()
+        if len(anos_unicos) >= 2:
+            a_atual, a_prev = anos_unicos[-1], anos_unicos[-2]
+            curr_nat = (df_agg[df_agg["ANO_ESTATISTICA"] == a_atual]
+                        .groupby("NATUREZA_APURADA", observed=True)["N"].sum())
+            prev_nat = (df_agg[df_agg["ANO_ESTATISTICA"] == a_prev]
+                        .groupby("NATUREZA_APURADA", observed=True)["N"].sum())
+            yoy_df = pd.DataFrame({"atual": curr_nat, "anterior": prev_nat}).fillna(0)
+            yoy_df["variacao_pct"] = (
+                (yoy_df["atual"] - yoy_df["anterior"])
+                / yoy_df["anterior"].replace(0, pd.NA) * 100
+            )
+            yoy_df = yoy_df.reset_index().sort_values("atual", ascending=False).head(15)
+        extra: dict = {"evol_anual": evol_anual_fb}
+    else:
+        # Cada linha é um registro (BO) — conta diretamente
+        total = len(df)
+        anos_unicos = sorted(df["ANO_ESTATISTICA"].dropna().unique().astype(int).tolist())
+
+        nat_counts = df["NATUREZA_APURADA"].value_counts().reset_index()
+        nat_counts.columns = ["NATUREZA_APURADA", "N"]
+
+        top_bairros = pd.DataFrame()
+        if "BAIRRO" in df.columns:
+            top_bairros = (
+                df["BAIRRO"].dropna().str.strip().str.upper()
+                .value_counts().head(15).reset_index()
+            )
+            top_bairros.columns = ["BAIRRO", "N"]
+
+        top_dp = pd.DataFrame()
+        if "NOME_DELEGACIA" in df.columns:
+            top_dp = (
+                df["NOME_DELEGACIA"].dropna().str.strip()
+                .value_counts().head(15).reset_index()
+            )
+            top_dp.columns = ["DpGeoDes", "N"]  # normaliza para o mesmo nome usado por gather()
+
+        top_local = pd.DataFrame()
+        if "DESCR_TIPOLOCAL" in df.columns:
+            top_local = (
+                df["DESCR_TIPOLOCAL"].dropna().str.strip()
+                .value_counts().head(10).reset_index()
+            )
+            top_local.columns = ["TIPO_LOCAL", "N"]
+
+        top_periodo = pd.DataFrame()
+        if "DESC_PERIODO" in df.columns:
+            top_periodo = (
+                df["DESC_PERIODO"].dropna().str.strip()
+                .value_counts().reset_index()
+            )
+            top_periodo.columns = ["PERIODO", "N"]
+
+        evol_anual_raw = (
+            df.groupby(["ANO_ESTATISTICA", "NATUREZA_APURADA"], observed=True)
+            .size().reset_index(name="N")
+        )
+        por_ano = df.groupby("ANO_ESTATISTICA").size().reset_index(name="N")
+
+        # Último mês disponível por ano (informa ao quiz que 2026 é parcial)
+        ultimo_mes_por_ano: dict = {}
+        if "MES_ESTATISTICA" in df.columns:
+            for ano in anos_unicos:
+                meses = df.loc[df["ANO_ESTATISTICA"] == ano, "MES_ESTATISTICA"].dropna()
+                if not meses.empty:
+                    ultimo_mes_por_ano[int(ano)] = int(meses.max())
+
+        # Tabela ano × natureza — inclui TODAS as naturezas por ano (não só top)
+        nat_por_ano = (
+            df.groupby(["ANO_ESTATISTICA", "NATUREZA_APURADA"], observed=True)
+            .size().reset_index(name="N")
+            .sort_values(["ANO_ESTATISTICA", "N"], ascending=[True, False])
+        )
+
+        # YoY: último ano vs penúltimo
+        yoy_df = pd.DataFrame()
+        if len(anos_unicos) >= 2:
+            a_atual, a_prev = anos_unicos[-1], anos_unicos[-2]
+            curr_nat = df[df["ANO_ESTATISTICA"] == a_atual].groupby("NATUREZA_APURADA").size()
+            prev_nat = df[df["ANO_ESTATISTICA"] == a_prev].groupby("NATUREZA_APURADA").size()
+            yoy_df = pd.DataFrame({"atual": curr_nat, "anterior": prev_nat}).fillna(0)
+            yoy_df["variacao_pct"] = (
+                (yoy_df["atual"] - yoy_df["anterior"])
+                / yoy_df["anterior"].replace(0, pd.NA) * 100
+            )
+            yoy_df = yoy_df.reset_index().sort_values("atual", ascending=False).head(15)
+
+        extra = {
+            "evol_anual":        evol_anual_raw,
+            "nat_por_ano":       nat_por_ano,
+            "ultimo_mes_por_ano": ultimo_mes_por_ano,
+            "top_bairros":       top_bairros,
+            "top_dp_raw":        top_dp,
+            "top_local":         top_local,
+            "top_periodo":       top_periodo,
+            "por_ano":           por_ano,
+        }
+
+    # Estatísticas de celulares subtraídos (via aggregate, disponível mesmo sem processed/)
+    cel_stats = _load_celulares_stats()
+    extra["cel_stats"] = cel_stats
+
+    # dp_rank a partir dos dados brutos ou fallback via agregados
+    dp_rank = extra.get("top_dp_raw", pd.DataFrame())
+    if dp_rank.empty:
+        dp_df = _data.por_dp()
+        if not dp_df.empty and "DpGeoDes" in dp_df.columns:
+            grp_cols = (["DpGeoCod", "DpGeoDes"] if "DpGeoCod" in dp_df.columns
+                        else ["DpGeoDes"])
+            dp_rank = (
+                dp_df.groupby(grp_cols, observed=True)["N"]
+                .sum().sort_values(ascending=False).head(15).reset_index()
+            )
+
+    # Período dos dados
+    if anos_unicos:
+        data_ini_lbl = f"01/01/{anos_unicos[0]}"
+        data_fim_lbl = f"12/{anos_unicos[-1]}"
+    else:
+        data_ini_lbl = data_fim_lbl = "N/D"
+
+    mhd_raw = _data.matriz_hora_dia()
+
+    return {
+        "filtros":               None,
+        "escopo_label":          "SP-Capital (base completa)",
+        "periodo_label":         f"{data_ini_lbl} a {data_fim_lbl}",
+        "anos_unicos":           anos_unicos,
+        "serie_f":               pd.DataFrame(),
+        "serie_total":           pd.DataFrame(),
+        "total_periodo":         total,
+        "total_periodo_anterior": 0,
+        "ultimo_ano":            int(anos_unicos[-1]) if anos_unicos else 0,
+        "delta_yoy":             0.0,
+        "nat_counts":            nat_counts,
+        "yoy_df":                yoy_df,
+        "dp_rank":               dp_rank,
+        "dp_all":                pd.DataFrame(),
+        "pontos_f":              pd.DataFrame(),
+        "dp_map_center":         {"lat": -23.5505, "lon": -46.6333, "zoom": 10},
+        "mhd_f":                 mhd_raw if not mhd_raw.empty else pd.DataFrame(),
+        "dia_mes_f":             pd.DataFrame(),
+        "evol_anual":            extra.get("evol_anual", pd.DataFrame()),
+        "d_prev_ini":            None,
+        "d_prev_fim":            None,
+        "extra":                 extra,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Figuras
 # ---------------------------------------------------------------------------
@@ -209,6 +510,16 @@ _GEO_PATH = (
     __import__("pathlib").Path(__file__).resolve().parents[2]
     / "data" / "geo" / "DP.json"
 )
+
+_LOGO_PATH = (
+    __import__("pathlib").Path(__file__).resolve().parents[2]
+    / "brand" / "InsideGeoLab_logo.PNG"
+)
+
+def _logo_b64() -> str:
+    if _LOGO_PATH.exists():
+        return base64.b64encode(_LOGO_PATH.read_bytes()).decode()
+    return ""
 
 
 def _dp_map_center(dp_cod: Optional[str]) -> tuple:
@@ -392,30 +703,34 @@ def _build_pontos_figure(d: dict) -> Optional[go.Figure]:
     return fig
 
 
-def _build_calor_figure(d: dict) -> Optional[go.Figure]:
+def _build_calor_figure(d: dict, radius: int = 12, opacity: float = 0.75) -> Optional[go.Figure]:
     """Mapa de calor (densidade) de ocorrências."""
     pts: pd.DataFrame = d.get("pontos_f", pd.DataFrame())
     if pts.empty or not {"LATITUDE", "LONGITUDE"}.issubset(pts.columns):
         return None
 
     center_lat, center_lon, zoom = d.get("dp_map_center", (-23.5505, -46.6333, 11))
+    # Zoom +1 para relatórios de DP específica — centraliza melhor na área do recorte
+    filtros = d.get("filtros")
+    if filtros and getattr(filtros, "dp_cod", None):
+        zoom = min(zoom + 1, 15)
     total_str = f"{len(pts):,}".replace(",", ".")
     fig = px.density_mapbox(
         pts,
         lat="LATITUDE", lon="LONGITUDE",
-        radius=12,
+        radius=radius,
         mapbox_style="open-street-map",
         zoom=zoom,
         center={"lat": center_lat, "lon": center_lon},
         color_continuous_scale="YlOrRd",
-        opacity=0.75,
+        opacity=opacity,
         title=f"Mapa de Calor — Densidade de Ocorrências ({total_str} registros)",
     )
-    fig.update_layout(margin=dict(l=0, r=0, t=50, b=0), height=520)
+    fig.update_layout(margin=dict(l=0, r=0, t=50, b=0), height=680)
     return fig
 
 
-def build_figures(d: dict) -> dict:
+def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) -> dict:
     """Constrói todas as figuras Plotly para o relatório."""
     figs: dict[str, go.Figure] = {}
     _PALETTE = px.colors.qualitative.Set2
@@ -521,41 +836,127 @@ def build_figures(d: dict) -> dict:
         fig.update_layout(margin=dict(t=50))
         figs["serie_total"] = fig
 
-    # 7) Mapa coroplético por DP
-    _choro = _build_choro_figure(d)
-    if _choro is not None:
-        figs["mapa_dp"] = _choro
-
-    # 8) Mapa de pontos
-    _pontos_fig = _build_pontos_figure(d)
-    if _pontos_fig is not None:
-        figs["mapa_pontos"] = _pontos_fig
-
-    # 9) Mapa de calor
-    _calor_fig = _build_calor_figure(d)
+    # 9) Mapa de calor geral
+    _calor_fig = _build_calor_figure(d, radius=calor_radius, opacity=calor_opacity)
     if _calor_fig is not None:
         figs["mapa_calor"] = _calor_fig
 
-    # 10) Matriz hora × dia
-    if not d["mhd_f"].empty and {"FAIXA_HORA", "DIA_SEMANA", "N"}.issubset(d["mhd_f"].columns):
+    # 10) Matriz hora × dia geral
+    dias_ord   = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+    faixas_ord = ["Madrugada", "Manhã", "Tarde", "Noite"]
+
+    def _matriz_hora_dia(df_mhd: pd.DataFrame, titulo: str) -> Optional[go.Figure]:
+        if df_mhd.empty or not {"FAIXA_HORA", "DIA_SEMANA", "N"}.issubset(df_mhd.columns):
+            return None
         pivot = (
-            d["mhd_f"].groupby(["DIA_SEMANA", "FAIXA_HORA"], observed=True)["N"]
+            df_mhd.groupby(["DIA_SEMANA", "FAIXA_HORA"], observed=True)["N"]
             .sum().unstack(fill_value=0)
         )
-        dias_ord = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
-        faixas_ord = ["Madrugada", "Manhã", "Tarde", "Noite"]
-        dias = [x for x in dias_ord if x in pivot.index]
+        dias   = [x for x in dias_ord   if x in pivot.index]
         faixas = [x for x in faixas_ord if x in pivot.columns]
-        if dias and faixas:
-            pivot = pivot.reindex(index=dias, columns=faixas, fill_value=0)
-            fig = px.imshow(
-                pivot, text_auto=",d",
-                color_continuous_scale="YlOrRd",
-                title="Distribuição por Dia da Semana e Faixa Horária",
-                labels={"x": "Faixa Horária", "y": "Dia da Semana", "color": "Ocorrências"},
-            )
-            fig.update_layout(height=320, margin=dict(t=50))
-            figs["matriz"] = fig
+        if not dias or not faixas:
+            return None
+        pivot = pivot.reindex(index=dias, columns=faixas, fill_value=0)
+        fig = px.imshow(
+            pivot, text_auto=",d",
+            color_continuous_scale="YlOrRd",
+            title=titulo,
+            labels={"x": "Faixa Horária", "y": "Dia da Semana", "color": "Ocorrências"},
+        )
+        fig.update_layout(height=320, margin=dict(t=50))
+        return fig
+
+    def _matriz_dia_mes(df_dm: pd.DataFrame, titulo: str) -> Optional[go.Figure]:
+        if df_dm.empty or not {"FAIXA_HORA", "DIA_MES", "N"}.issubset(df_dm.columns):
+            return None
+        pivot = (
+            df_dm.groupby(["FAIXA_HORA", "DIA_MES"], observed=True)["N"]
+            .sum().unstack(fill_value=0)
+        )
+        faixas = [x for x in faixas_ord if x in pivot.index]
+        if not faixas:
+            return None
+        pivot = pivot.reindex(index=faixas, fill_value=0)
+        dias_cols = sorted([c for c in pivot.columns if isinstance(c, (int, float))],
+                           key=lambda x: int(x))
+        pivot = pivot[dias_cols]
+        fig = px.imshow(
+            pivot, text_auto=",d",
+            color_continuous_scale="YlOrRd",
+            title=titulo,
+            labels={"x": "Dia do Mês", "y": "Faixa Horária", "color": "Ocorrências"},
+        )
+        fig.update_layout(height=300, margin=dict(t=50))
+        return fig
+
+    _fig_mhd = _matriz_hora_dia(d["mhd_f"], "Distribuição por Dia da Semana × Faixa Horária")
+    if _fig_mhd:
+        figs["matriz"] = _fig_mhd
+
+    _fig_dm = _matriz_dia_mes(d.get("dia_mes_f", pd.DataFrame()),
+                              "Distribuição por Dia do Mês × Faixa Horária")
+    if _fig_dm:
+        figs["matriz_dia_mes"] = _fig_dm
+
+    # ── Figuras por indicador ─────────────────────────────────────────────────
+    # Determina quais naturezas gerar: as selecionadas ou top-5
+    f_obj = d.get("filtros")
+    nat_selecionadas = (
+        list(getattr(f_obj, "naturezas", []))
+        if f_obj and getattr(f_obj, "naturezas", [])
+        else (d["nat_counts"].head(5)["NATUREZA_APURADA"].tolist()
+              if not d["nat_counts"].empty else [])
+    )
+    nat_selecionadas = nat_selecionadas[:6]  # máx 6 indicadores por relatório
+
+    pts_all: pd.DataFrame = d.get("pontos_f", pd.DataFrame())
+    mhd_all: pd.DataFrame = d.get("mhd_f", pd.DataFrame())
+    dm_all:  pd.DataFrame = d.get("dia_mes_f", pd.DataFrame())
+
+    for nat in nat_selecionadas:
+        slug = re.sub(r"[^a-z0-9]", "_", nat.lower())[:40]
+        total_nat = (
+            int(d["nat_counts"].loc[d["nat_counts"]["NATUREZA_APURADA"] == nat, "N"].sum())
+            if not d["nat_counts"].empty else 0
+        )
+        total_str = f"{total_nat:,}".replace(",", ".")
+
+        # Mapa de calor por indicador
+        if not pts_all.empty and "NATUREZA_APURADA" in pts_all.columns:
+            pts_nat = pts_all[pts_all["NATUREZA_APURADA"] == nat]
+            if not pts_nat.empty and {"LATITUDE", "LONGITUDE"}.issubset(pts_nat.columns):
+                center_lat, center_lon, zoom = d.get("dp_map_center", (-23.5505, -46.6333, 11))
+                if f_obj and getattr(f_obj, "dp_cod", None):
+                    zoom = min(zoom + 1, 15)
+                fig_c = px.density_mapbox(
+                    pts_nat,
+                    lat="LATITUDE", lon="LONGITUDE",
+                    radius=calor_radius,
+                    mapbox_style="open-street-map",
+                    zoom=zoom,
+                    center={"lat": center_lat, "lon": center_lon},
+                    color_continuous_scale="YlOrRd",
+                    opacity=calor_opacity,
+                    title=f"Mapa de Calor — {nat} ({total_str} registros)",
+                )
+                fig_c.update_layout(margin=dict(l=0, r=0, t=50, b=0), height=680)
+                figs[f"calor_nat_{slug}"] = fig_c
+
+        # Matriz hora × dia por indicador
+        if not mhd_all.empty and "NATUREZA_APURADA" in mhd_all.columns:
+            mhd_nat = mhd_all[mhd_all["NATUREZA_APURADA"] == nat]
+            fig_m = _matriz_hora_dia(mhd_nat,
+                                     f"Dia da Semana × Faixa Horária — {nat}")
+            if fig_m:
+                figs[f"hora_dia_nat_{slug}"] = fig_m
+
+        # Matriz dia do mês × faixa hora por indicador
+        if not dm_all.empty and "NATUREZA_APURADA" in dm_all.columns:
+            dm_nat = dm_all[dm_all["NATUREZA_APURADA"] == nat]
+            fig_d = _matriz_dia_mes(dm_nat,
+                                    f"Dia do Mês × Faixa Horária — {nat}")
+            if fig_d:
+                figs[f"hora_dm_nat_{slug}"] = fig_d
 
     return figs
 
@@ -891,6 +1292,251 @@ def _insights_gemini(d: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Criminal Quiz — perguntas livres sobre os dados
+# ---------------------------------------------------------------------------
+
+def _build_quiz_system(d: dict) -> str:
+    """Constrói o system-prompt do quiz com resumo dos dados disponíveis."""
+    f = d.get("filtros")
+    total = d["total_periodo"]
+
+    # Escopo e período — suporta gather() filtrado e gather_full()
+    if f is not None:
+        escopo      = f"Delegacia {f.dp_des}" if f.dp_cod else "SP-Capital (toda a cidade)"
+        periodo_str = (f"{f.data_ini.strftime('%d/%m/%Y')} a "
+                       f"{f.data_fim.strftime('%d/%m/%Y')}")
+        nat_label   = ", ".join(f.naturezas) if f.naturezas else "todas"
+    else:
+        escopo      = d.get("escopo_label", "SP-Capital (base completa)")
+        periodo_str = d.get("periodo_label", "todos os dados disponíveis")
+        nat_label   = "todas (base completa, sem filtro)"
+
+    anos = d.get("anos_unicos", [])
+    anos_str = ", ".join(str(a) for a in anos) if anos else "N/D"
+
+    nat_str = "\n".join(
+        f"  {i+1}. {r['NATUREZA_APURADA']}: {int(r['N']):,} ocorrências"
+        f" ({r['N']/total*100:.1f}%)"
+        for i, (_, r) in enumerate(d["nat_counts"].head(15).iterrows())
+    ) if not d["nat_counts"].empty and total > 0 else "  (sem dados)"
+
+    dp_str = ""
+    if not d["dp_rank"].empty:
+        dp_str = "\nTop 5 delegacias por volume:\n" + "\n".join(
+            f"  {i+1}. {r['DpGeoDes']}: {int(r['N']):,}"
+            for i, (_, r) in enumerate(d["dp_rank"].head(5).iterrows())
+        )
+
+    yoy_str = ""
+    d_prev_ini, d_prev_fim = d.get("d_prev_ini"), d.get("d_prev_fim")
+    if not d["yoy_df"].empty:
+        linhas = []
+        for _, row in d["yoy_df"].head(8).iterrows():
+            var = row.get("variacao_pct", float("nan"))
+            vs = f"{var:+.1f}%" if not pd.isna(var) else "nova"
+            linhas.append(
+                f"  {row['NATUREZA_APURADA']}: {int(row['atual']):,} atual"
+                f" / {int(row['anterior']):,} anterior ({vs})"
+            )
+        if d_prev_ini and d_prev_fim:
+            ref_label = (f"{d_prev_ini.strftime('%d/%m/%Y')} a "
+                         f"{d_prev_fim.strftime('%d/%m/%Y')}")
+        elif anos and len(anos) >= 2:
+            ref_label = f"{anos[-2]} vs {anos[-1]}"
+        else:
+            ref_label = "ano anterior"
+        yoy_str = f"\nComparativo YoY ({ref_label}):\n" + "\n".join(linhas)
+
+    mhd_str = ""
+    mhd_f = d.get("mhd_f", pd.DataFrame())
+    if not mhd_f.empty and {"FAIXA_HORA", "DIA_SEMANA", "N"}.issubset(mhd_f.columns):
+        faixa_tot = mhd_f.groupby("FAIXA_HORA", observed=True)["N"].sum()
+        dia_tot   = mhd_f.groupby("DIA_SEMANA", observed=True)["N"].sum()
+        pico_f    = faixa_tot.idxmax()
+        pico_d    = dia_tot.idxmax()
+        pct_f     = faixa_tot[pico_f] / faixa_tot.sum() * 100 if faixa_tot.sum() > 0 else 0
+        mhd_str   = (
+            f"\nDistribuição temporal: pico na faixa '{pico_f}' ({pct_f:.1f}%),"
+            f" dia de maior incidência: '{pico_d}'."
+        )
+
+    # Dados extras do gather_full (bairros, tipo local, período, totais anuais)
+    extra = d.get("extra", {})
+    bairros_str = ""
+    top_b = extra.get("top_bairros", pd.DataFrame())
+    if not top_b.empty:
+        bairros_str = "\nTop 10 bairros:\n" + "\n".join(
+            f"  {i+1}. {r['BAIRRO']}: {int(r['N']):,}"
+            for i, (_, r) in enumerate(top_b.head(10).iterrows())
+        )
+
+    local_str = ""
+    top_l = extra.get("top_local", pd.DataFrame())
+    if not top_l.empty:
+        local_str = "\nTop tipos de local:\n" + "\n".join(
+            f"  {r['TIPO_LOCAL']}: {int(r['N']):,}"
+            for _, r in top_l.iterrows()
+        )
+
+    periodo_dia_str = ""
+    top_p = extra.get("top_periodo", pd.DataFrame())
+    if not top_p.empty:
+        periodo_dia_str = "\nDistribuição por período do dia:\n" + "\n".join(
+            f"  {r['PERIODO']}: {int(r['N']):,} ({r['N']/total*100:.1f}%)"
+            for _, r in top_p.iterrows()
+        ) if total > 0 else ""
+
+    # Totais por ano + alerta de ano parcial
+    por_ano_str = ""
+    ultimo_mes_por_ano: dict = extra.get("ultimo_mes_por_ano", {})
+    pa = extra.get("por_ano", pd.DataFrame())
+    if not pa.empty:
+        linhas_ano = []
+        for _, r in pa.sort_values("ANO_ESTATISTICA").iterrows():
+            ano_int = int(r["ANO_ESTATISTICA"])
+            ult_mes = ultimo_mes_por_ano.get(ano_int)
+            sufixo = f" (dados até mês {ult_mes:02d} — ano parcial)" if ult_mes and ult_mes < 12 else ""
+            linhas_ano.append(f"  {ano_int}: {int(r['N']):,} BOs{sufixo}")
+        por_ano_str = "\nTotal por ano:\n" + "\n".join(linhas_ano)
+
+    # Tabela completa: todas as naturezas por ano (permite responder perguntas específicas)
+    nat_por_ano_str = ""
+    npa = extra.get("nat_por_ano", pd.DataFrame())
+    if not npa.empty:
+        blocos = []
+        for ano in sorted(npa["ANO_ESTATISTICA"].unique()):
+            ult_mes = ultimo_mes_por_ano.get(int(ano))
+            sufixo = f" (até mês {ult_mes:02d})" if ult_mes and ult_mes < 12 else ""
+            linhas_n = [f"    {r['NATUREZA_APURADA']}: {int(r['N']):,}"
+                        for _, r in npa[npa["ANO_ESTATISTICA"] == ano].iterrows()]
+            blocos.append(f"  {int(ano)}{sufixo}:\n" + "\n".join(linhas_n))
+        nat_por_ano_str = "\nOcorrências por natureza e ano:\n" + "\n".join(blocos)
+
+    # Seção de celulares subtraídos
+    cel = extra.get("cel_stats", {})
+    cel_str = ""
+    if cel:
+        por_ano_furto = cel.get("por_ano_furto", {})
+        por_ano_roubo = cel.get("por_ano_roubo", {})
+        ult_mes_cel   = cel.get("ultimo_mes", {})
+        top_marcas    = cel.get("top_marcas", {})
+        anos_cel      = cel.get("anos", [])
+        linhas_cel = []
+        for ano in anos_cel:
+            f_n = int(por_ano_furto.get(ano, 0))
+            r_n = int(por_ano_roubo.get(ano, 0))
+            ult  = ult_mes_cel.get(ano)
+            suf  = f" (até mês {ult:02d} — parcial)" if ult and ult < 12 else ""
+            linhas_cel.append(
+                f"  {ano}{suf}: {f_n+r_n:,} total  |  furto: {f_n:,}  |  roubo: {r_n:,}"
+            )
+        marcas_linha = "  " + " · ".join(
+            f"{marca}: {int(n):,}" for marca, n in list(top_marcas.items())[:8]
+        )
+        cel_str = (
+            "\nCELULARES SUBTRAÍDOS (fonte: SSP-SP CelularesSubtraidos):\n"
+            + "\n".join(linhas_cel)
+            + "\nTop marcas:\n" + marcas_linha
+        )
+
+    return f"""Você é um analista especializado em segurança pública de São Paulo.
+Responda perguntas sobre os dados criminais abaixo de forma objetiva, \
+em português, com no máximo 5 parágrafos curtos. Cite números e percentuais \
+quando relevante.
+
+IMPORTANTE: quando um ano estiver marcado como "parcial", explique isso ao \
+responder comparações. Para perguntas sobre celulares use a seção \
+"CELULARES SUBTRAÍDOS" — esses dados têm granularidade própria (furto/roubo, \
+marca, mês). Para outros crimes sem subcategoria específica, informe ao \
+usuário que estão agrupados em categorias gerais (ex.: "ROUBO - OUTROS").
+
+DADOS DISPONÍVEIS:
+Escopo: {escopo}
+Período coberto: {periodo_str}
+Naturezas disponíveis: {nat_label}
+Total de BOs: {total:,}
+{por_ano_str}
+
+Todas as naturezas (total geral):
+{nat_str}
+{nat_por_ano_str}
+{yoy_str}
+{dp_str}
+{bairros_str}
+{local_str}
+{periodo_dia_str}
+{mhd_str}
+{cel_str}
+"""
+
+
+def quiz_answer(question: str, d: dict, history: list[dict]) -> str:
+    """Responde pergunta livre sobre os dados via Claude → Gemini → fallback."""
+    context = _build_quiz_system(d)
+    try:
+        return _quiz_claude(question, context, history)
+    except Exception:
+        pass
+    try:
+        return _quiz_gemini(question, context, history)
+    except Exception:
+        pass
+    return (
+        "Configure **ANTHROPIC_API_KEY** (Claude) ou **GOOGLE_API_KEY** "
+        "(Gemini — gratuito) para habilitar respostas por IA."
+    )
+
+
+def _quiz_claude(question: str, context: str, history: list[dict]) -> str:
+    try:
+        import anthropic  # type: ignore
+    except ImportError:
+        raise RuntimeError("anthropic nao instalado")
+    api_key = _get_api_key("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise RuntimeError("ANTHROPIC_API_KEY nao configurada")
+
+    msgs: list[dict] = []
+    for h in history[-10:]:  # até 10 turnos anteriores
+        if h["role"] in ("user", "assistant"):
+            msgs.append({"role": h["role"], "content": h["content"]})
+    msgs.append({"role": "user", "content": question})
+
+    client = anthropic.Anthropic(api_key=api_key)
+    resp = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=800,
+        system=context,
+        messages=msgs,
+    )
+    return resp.content[0].text
+
+
+def _quiz_gemini(question: str, context: str, history: list[dict]) -> str:
+    try:
+        from google import genai  # type: ignore
+    except ImportError:
+        raise RuntimeError("google-genai nao instalado")
+    api_key = _get_api_key("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GOOGLE_API_KEY nao configurada")
+
+    conv = ""
+    for h in history[-8:]:
+        role = "Usuário" if h["role"] == "user" else "Assistente"
+        conv += f"{role}: {h['content']}\n\n"
+
+    prompt = f"{context}\n\n{conv}Pergunta: {question}"
+    client = genai.Client(api_key=api_key)
+    for _model in ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"):
+        try:
+            return client.models.generate_content(model=_model, contents=prompt).text
+        except Exception:
+            continue
+    raise RuntimeError("Nenhum modelo Gemini disponivel")
+
+
+# ---------------------------------------------------------------------------
 # Renderização HTML
 # ---------------------------------------------------------------------------
 
@@ -903,17 +1549,32 @@ body {
     font-size: 14px;
 }
 header {
-    background: linear-gradient(135deg, #0C2B4E 0%, #1565C0 100%);
+    background: linear-gradient(to right, #0C2B4E 0%, #1565C0 45%, #5b9bd5 70%, #d0e4f7 88%, #ffffff 100%);
     color: white;
-    padding: 32px 48px 24px;
+    padding: 0;
     border-bottom: 4px solid #FFC107;
 }
+.header-inner {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 28px 48px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.header-text { flex: 1; }
+.header-logo-img {
+    height: 64px;
+    max-width: 180px;
+    object-fit: contain;
+    filter: drop-shadow(0 2px 4px rgba(0,0,0,0.15));
+}
 header .brand { font-size: 12px; letter-spacing: 2px; opacity: 0.8; text-transform: uppercase; }
-header h1 { font-size: 28px; font-weight: 700; margin: 8px 0 4px; }
-header .subtitle { font-size: 16px; opacity: 0.85; margin-bottom: 16px; }
+header h1 { font-size: 26px; font-weight: 700; margin: 8px 0 4px; }
+header .subtitle { font-size: 15px; opacity: 0.85; margin-bottom: 14px; }
 header .meta {
-    display: flex; gap: 24px; font-size: 12px; opacity: 0.7;
-    flex-wrap: wrap; border-top: 1px solid rgba(255,255,255,0.2); padding-top: 12px;
+    display: flex; gap: 20px; font-size: 12px; opacity: 0.7;
+    flex-wrap: wrap; border-top: 1px solid rgba(255,255,255,0.2); padding-top: 10px;
 }
 main { max-width: 1200px; margin: 0 auto; padding: 32px 24px; }
 section { background: white; border-radius: 8px; padding: 24px; margin-bottom: 24px;
@@ -952,7 +1613,7 @@ footer {
     border-top: 1px solid #DDD; margin-top: 16px;
 }
 @media print {
-    header { background: #0C2B4E !important; -webkit-print-color-adjust: exact; }
+    header { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     section { page-break-inside: avoid; }
 }
 @media (max-width: 768px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
@@ -965,9 +1626,15 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
     nat_label = ", ".join(f.naturezas) if f.naturezas else "Todas as naturezas"
     gerado_em = datetime.now().strftime("%d/%m/%Y às %H:%M")
 
+    _plotly_included = [False]
     def _fig_html(fig: go.Figure) -> str:
-        return pio.to_html(fig, full_html=False, include_plotlyjs=False,
-                           config={"responsive": True})
+        if not _plotly_included[0]:
+            _plotly_included[0] = True
+            inc = "cdn"
+        else:
+            inc = False
+        return pio.to_html(fig, full_html=False, include_plotlyjs=inc,
+                           config={"displayModeBar": False})
 
     def _kpi(titulo: str, valor: str, sub: str = "", cls: str = "") -> str:
         sub_html = f'<div class="kpi-sub">{sub}</div>' if sub else ""
@@ -999,7 +1666,7 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
         f'<div class="kpi-grid">{kpis_html}</div></section>'
     )
 
-    # Figuras na ordem desejada
+    # Figuras gerais na ordem desejada
     fig_config = [
         ("serie_total",      "Tendência Mensal — Total Geral"),
         ("evolucao_mensal",  "Evolução Mensal — Top 5 Naturezas"),
@@ -1007,16 +1674,49 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
         ("top_naturezas",    "Ranking de Naturezas Criminais"),
         ("yoy",              "Comparação com o Mesmo Período do Ano Anterior"),
         ("ranking_dp",       "Ranking por Delegacia (DP) — Top 15"),
-        ("mapa_dp",          "Distribuição Geográfica por Delegacia (DP)"),
-        ("mapa_pontos",      "Pontos de Ocorrência"),
-        ("mapa_calor",       "Mapa de Calor — Densidade de Ocorrências"),
-        ("matriz",           "Distribuição por Dia da Semana e Faixa Horária"),
+        ("mapa_calor",       "Mapa de Calor (Hotspot) — Densidade de Ocorrências"),
+        ("matriz",           "Distribuição por Dia da Semana × Faixa Horária"),
+        ("matriz_dia_mes",   "Distribuição por Dia do Mês × Faixa Horária"),
     ]
     for key, titulo in fig_config:
         if key in figs:
             sections.append(
                 f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>'
             )
+
+    # Figuras por indicador — agrupadas por natureza
+    per_ind_nats = sorted({
+        k.split("_nat_")[0]  # extrai prefixo (calor, hora_dia, hora_dm)
+        for k in figs if "_nat_" in k
+    })
+    nat_slugs = sorted({k.split("_nat_")[1] for k in figs if "_nat_" in k})
+    if nat_slugs:
+        sections.append('<section><h2>Análise por Indicador</h2></section>')
+        for slug in nat_slugs:
+            # Título da seção do indicador: lê do título da primeira figura encontrada
+            nat_titulo = ""
+            for prefix in ("calor", "hora_dia", "hora_dm"):
+                key = f"{prefix}_nat_{slug}"
+                if key in figs:
+                    raw_title = figs[key].layout.title.text or ""
+                    nat_titulo = raw_title.split("—")[-1].strip() if "—" in raw_title else raw_title
+                    break
+            if nat_titulo:
+                sections.append(f'<section><h3>{nat_titulo}</h3>')
+            else:
+                sections.append(f'<section>')
+
+            for prefix, label in [
+                ("calor",    "Mapa de Calor"),
+                ("hora_dia", "Dia da Semana × Faixa Horária"),
+                ("hora_dm",  "Dia do Mês × Faixa Horária"),
+            ]:
+                key = f"{prefix}_nat_{slug}"
+                if key in figs:
+                    sections.append(
+                        f'<h4>{label}</h4>{_fig_html(figs[key])}'
+                    )
+            sections.append('</section>')
 
     # Tabela top naturezas
     if not d["nat_counts"].empty and d["total_periodo"] > 0:
@@ -1058,24 +1758,34 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
 
     sections_html = "\n".join(sections)
 
+    logo_b64 = _logo_b64()
+    logo_html = (
+        f'<img src="data:image/png;base64,{logo_b64}" class="header-logo-img" alt="InsightGeoLab">'
+        if logo_b64 else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Relatório Criminal — {escopo} · {f.data_ini.strftime('%m/%Y')}</title>
-<script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
 <style>{_CSS}</style>
 </head>
 <body>
 <header>
-  <div class="brand">InsightGeoLab AI · Portal de Análise Criminal</div>
-  <h1>Relatório de Análise Criminal</h1>
-  <div class="subtitle">{escopo}</div>
-  <div class="meta">
-    <span>📅 Período: {f.data_ini.strftime('%d/%m/%Y')} a {f.data_fim.strftime('%d/%m/%Y')}</span>
-    <span>🔍 Naturezas: {nat_label}</span>
-    <span>🕐 Gerado em: {gerado_em}</span>
+  <div class="header-inner">
+    <div class="header-text">
+      <div class="brand">InsightGeoLab AI · Portal de Análise Criminal</div>
+      <h1>Relatório de Análise Criminal</h1>
+      <div class="subtitle">{escopo}</div>
+      <div class="meta">
+        <span>📅 Período: {f.data_ini.strftime('%d/%m/%Y')} a {f.data_fim.strftime('%d/%m/%Y')}</span>
+        <span>🔍 Naturezas: {nat_label}</span>
+        <span>🕐 Gerado em: {gerado_em}</span>
+      </div>
+    </div>
+    <div>{logo_html}</div>
   </div>
 </header>
 <main>{sections_html}</main>
@@ -1101,16 +1811,14 @@ _GREY   = (150, 150, 150)
 
 # Dimensões (px) para exportar cada figura via kaleido.
 _FIG_DIMS: dict[str, tuple[int, int]] = {
-    "serie_total":     (1100, 420),
-    "evolucao_mensal": (1100, 460),
-    "evol_anual":      (1100, 460),
-    "top_naturezas":   (1100, 580),
-    "yoy":             (1100, 580),
-    "ranking_dp":      (1100, 520),
-    "mapa_dp":         (1100, 580),
-    "mapa_pontos":     (1100, 580),
-    "mapa_calor":      (1100, 580),
-    "matriz":          (1000, 380),
+    "serie_total":     (1100, 360),
+    "evolucao_mensal": (1100, 400),
+    "evol_anual":      (1100, 400),
+    "top_naturezas":   (1100, 500),
+    "yoy":             (1100, 500),
+    "ranking_dp":      (1100, 460),
+    "mapa_calor":      (1100, 900),    # proporção quadrada — centraliza melhor na DP
+    "matriz":          (1000, 360),
 }
 
 
@@ -1161,34 +1869,66 @@ def _figs_to_png(figs: dict) -> dict[str, bytes]:
 
 
 def _pdf_header_bar(pdf, escopo: str, periodo: str) -> None:
-    """Barra de cabeçalho azul escuro com título e período."""
-    pdf.set_fill_color(*_BLUE)
-    pdf.rect(0, 0, 210, 38, style="F")
+    """Barra de cabeçalho com gradiente simulado (azul→branco) + logo."""
+    # Gradiente: 20 faixas de #0C2B4E (esq) até branco (dir)
+    steps = 20
+    for i in range(steps):
+        t = i / (steps - 1)
+        r = int(_BLUE[0] + (_WHITE[0] - _BLUE[0]) * t)
+        g = int(_BLUE[1] + (_WHITE[1] - _BLUE[1]) * t)
+        b = int(_BLUE[2] + (_WHITE[2] - _BLUE[2]) * t)
+        x = 210.0 * i / steps
+        w = 210.0 / steps + 0.5
+        pdf.set_fill_color(r, g, b)
+        pdf.rect(x, 0, w, 38, style="F")
+
     # Barra dourada na base
     pdf.set_fill_color(*_GOLD)
     pdf.rect(0, 36, 210, 2, style="F")
 
-    pdf.set_text_color(*_WHITE)
-    pdf.set_font("Helvetica", "B", 20)
-    pdf.set_xy(15, 8)
-    pdf.cell(0, 10, "Relatorio de Analise Criminal", ln=True)
+    # Logo: aspect ratio preservado — somente h= (FPDF calcula w automaticamente)
+    logo_x = 157.0
+    if _LOGO_PATH.exists():
+        try:
+            from PIL import Image as _PILImg
+            _lw, _lh = _PILImg.open(str(_LOGO_PATH)).size
+            logo_h = 27.0
+            logo_w = logo_h * _lw / _lh        # largura natural (sem distorção)
+            if logo_w > 52.0:                  # muito largo: escala proporcional
+                logo_h = 52.0 * _lh / _lw
+                logo_w = 52.0
+            logo_x = 210.0 - 8.0 - logo_w     # alinhado à direita, 8mm de margem
+            pdf.image(str(_LOGO_PATH), x=logo_x, y=5, h=logo_h)   # sem w= → ratio ok
+        except Exception:
+            pass
 
-    pdf.set_font("Helvetica", "", 12)
+    # Texto (lado esquerdo) — largura limitada para não colidir com a logo
+    text_w = logo_x - 15 - 4          # 4mm de folga antes da logo
+    pdf.set_text_color(*_WHITE)
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.set_xy(15, 8)
+    pdf.cell(text_w, 10, "Relatorio de Analise Criminal", ln=True)
+
+    pdf.set_font("Helvetica", "", 11)
     pdf.set_xy(15, 20)
-    pdf.cell(0, 6, escopo, ln=True)
+    pdf.cell(text_w, 6, escopo, ln=True)
 
     pdf.set_font("Helvetica", "I", 9)
     pdf.set_text_color(*_GOLD)
     pdf.set_xy(15, 28)
-    pdf.cell(0, 6, f"InsightGeoLab AI  |  {periodo}", ln=True)
+    pdf.cell(text_w, 6, f"InsightGeoLab AI  |  {periodo}", ln=True)
 
     pdf.set_text_color(*_BODY)
     pdf.set_y(46)
 
 
-def _pdf_section_title(pdf, title: str) -> None:
-    """Título de seção com borda esquerda azul."""
-    if pdf.get_y() > 265:
+def _pdf_section_title(pdf, title: str, min_remaining: float = 60.0) -> None:
+    """Título de seção com borda esquerda azul.
+
+    Quebra de página se restar menos de ``min_remaining`` mm — garante que
+    o título nunca fique na última linha de uma página separado do gráfico.
+    """
+    if pdf.get_y() > 297 - 15 - min_remaining:
         pdf.add_page()
     pdf.set_fill_color(*_ACCENT)
     pdf.rect(15, pdf.get_y(), 3, 7, style="F")
@@ -1382,20 +2122,35 @@ def render_pdf(
     import io
     import plotly.io as pio
 
-    fig_pngs: dict[str, bytes] = {}
-    fig_order = [
+    _BASE_ORDER = [
         "serie_total", "evolucao_mensal", "evol_anual",
         "top_naturezas", "yoy", "ranking_dp",
-        "mapa_dp", "mapa_pontos", "mapa_calor", "matriz",
+        "mapa_calor", "matriz", "matriz_dia_mes",
     ]
+    # Adiciona figuras por indicador após as gerais
+    _per_ind_keys = sorted(k for k in figs if "_nat_" in k)
+    fig_order = _BASE_ORDER + _per_ind_keys
+
+    total_steps = len(fig_order) + 3
+
+    fig_pngs: dict[str, bytes] = {}
     for key in fig_order:
-        if key in figs:
-            w, h = _FIG_DIMS.get(key, (1100, 460))
-            try:
-                fig_pngs[key] = pio.to_image(figs[key], format="png", width=w, height=h, scale=1.5)
-            except Exception:
-                pass
-            _progress(f"Gráfico: {key}")
+        if key not in figs:
+            continue
+        is_calor = key == "mapa_calor" or key.startswith("calor_nat_")
+        w, h = _FIG_DIMS.get(key, (1100, 900) if is_calor else (1100, 460))
+        fig_to_export = figs[key]
+        try:
+            fig_pngs[key] = pio.to_image(fig_to_export, format="png", width=w, height=h, scale=1.5)
+        except Exception:
+            if is_calor:
+                try:
+                    fig2 = go.Figure(fig_to_export)
+                    fig2.update_layout(mapbox_style="white-bg")
+                    fig_pngs[key] = pio.to_image(fig2, format="png", width=w, height=h, scale=1.5)
+                except Exception:
+                    pass
+        _progress(f"Gráfico: {key}")
 
     # 2. Monta PDF
     _progress("Compondo PDF...")
@@ -1461,16 +2216,49 @@ def render_pdf(
         "top_naturezas":   "Ranking - Top 20 Naturezas Criminais",
         "yoy":             "Comparacao com o Mesmo Periodo do Ano Anterior",
         "ranking_dp":      "Ranking por Delegacia (DP) - Top 15",
-        "mapa_dp":         "Distribuicao Geografica por Delegacia (DP)",
-        "mapa_pontos":     "Pontos de Ocorrencia",
-        "mapa_calor":      "Mapa de Calor - Densidade de Ocorrencias",
-        "matriz":          "Distribuicao por Dia da Semana e Faixa Horaria",
+        "mapa_calor":      "Mapa de Calor (Hotspot) - Densidade de Ocorrencias",
+        "matriz":          "Distribuicao por Dia da Semana x Faixa Horaria",
+        "matriz_dia_mes":  "Distribuicao por Dia do Mes x Faixa Horaria",
     }
+    # Títulos dinâmicos para figuras por indicador
+    for key in _per_ind_keys:
+        if key in figs:
+            raw = figs[key].layout.title.text or key
+            chart_titles[key] = _safe_pdf_text(raw)
+
+    _current_ind_slug = None  # controla quando mudamos de indicador
     for key in fig_order:
-        if key in fig_pngs:
-            pdf.add_page()
+        if key not in fig_pngs:
+            continue
+        is_calor_key = key == "mapa_calor" or key.startswith("calor_nat_")
+
+        # Cabeçalho de seção ao mudar de indicador
+        if "_nat_" in key:
+            slug = key.split("_nat_")[1]
+            if slug != _current_ind_slug:
+                _current_ind_slug = slug
+                # Título da seção do indicador
+                nat_titulo = ""
+                for prefix in ("calor", "hora_dia", "hora_dm"):
+                    k2 = f"{prefix}_nat_{slug}"
+                    if k2 in figs:
+                        raw_t = figs[k2].layout.title.text or ""
+                        nat_titulo = raw_t.split("—")[-1].strip() if "—" in raw_t else raw_t
+                        break
+                if nat_titulo:
+                    pdf.add_page()
+                    _pdf_section_title(pdf, _safe_pdf_text(f"Indicador: {nat_titulo}"))
+
+        if is_calor_key:
+            if "_nat_" not in key:  # mapa geral sempre em página própria
+                pdf.add_page()
             _pdf_section_title(pdf, chart_titles.get(key, key))
-            _pdf_add_chart(pdf, fig_pngs[key])
+        else:
+            _fw, _fh = _FIG_DIMS.get(key, (1100, 460))
+            est_mm = 180.0 * _fh / _fw
+            _pdf_section_title(pdf, chart_titles.get(key, key),
+                               min_remaining=min(est_mm + 16, 220))
+        _pdf_add_chart(pdf, fig_pngs[key])
 
     # Tabela top naturezas
     if not d["nat_counts"].empty and d["total_periodo"] > 0:

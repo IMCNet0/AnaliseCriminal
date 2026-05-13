@@ -130,7 +130,7 @@ def _bairro_chart(df_all: pd.DataFrame, fonte: str,
         agg = agg.merge(bairro_ctx, on="LOGRADOURO", how="left")
         bairro_col = agg["BAIRRO"].fillna("").astype(str)
         agg["Logradouro"] = agg["LOGRADOURO"] + agg.apply(
-            lambda r: f" ({r['BAIRRO']})" if r["BAIRRO"] not in ("", "<NA>") else "", axis=1
+            lambda r: f" ({r['BAIRRO']})" if not pd.isna(r["BAIRRO"]) and str(r["BAIRRO"]).strip() not in ("", "<NA>") else "", axis=1
         )
         top = agg.nlargest(15, "N").sort_values("N")[["Logradouro", "N"]].rename(columns={"N": "Ocorrências"})
         y_col = "Logradouro"

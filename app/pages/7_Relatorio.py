@@ -132,6 +132,22 @@ else:
 st.divider()
 
 # ---------------------------------------------------------------------------
+# Controles do mapa de calor (hotspot)
+# ---------------------------------------------------------------------------
+st.markdown("#### Configurações do Mapa de Calor")
+_hc1, _hc2 = st.columns(2)
+calor_radius = _hc1.slider(
+    "Raio da mancha (px)", min_value=5, max_value=40, value=12, step=1,
+    help="Raio de influência de cada ponto no mapa de calor.",
+    key="rel_calor_radius",
+)
+calor_opacity = _hc2.slider(
+    "Opacidade", min_value=0.2, max_value=1.0, value=0.75, step=0.05,
+    help="Transparência da camada de calor sobre o mapa base.",
+    key="rel_calor_opacity",
+)
+
+# ---------------------------------------------------------------------------
 # Geração
 # ---------------------------------------------------------------------------
 SS_DATA = "relatorio_data"
@@ -148,7 +164,7 @@ if st.button("▶ Gerar Relatório", type="primary", use_container_width=True):
         d = rpt.gather(f)
         prog.progress(20, text="Construindo visualizações…")
 
-        figs = rpt.build_figures(d)
+        figs = rpt.build_figures(d, calor_radius=calor_radius, calor_opacity=calor_opacity)
         prog.progress(55, text="Gerando insights…")
 
         insights = rpt.generate_insights(d)
@@ -271,9 +287,7 @@ if SS_HTML in st.session_state:
             "top_naturezas":   "Ranking de Naturezas Criminais",
             "yoy":             "Comparação Interanual (YoY)",
             "ranking_dp":      "Ranking por Delegacia (DP)",
-            "mapa_dp":         "Distribuição Geográfica por Delegacia (DP)",
-            "mapa_pontos":     "Pontos de Ocorrência",
-            "mapa_calor":      "Mapa de Calor — Densidade de Ocorrências",
+            "mapa_calor":      "Mapa de Calor (Hotspot) — Densidade de Ocorrências",
             "matriz":          "Distribuição Dia × Faixa Horária",
         }
         for key, label in fig_labels.items():

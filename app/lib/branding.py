@@ -89,31 +89,52 @@ def apply_brand(page_title: str | None = None, layout: str = "wide") -> dict:
         [data-testid="stSidebar"] {{background: #F7F9FC; border-right: 1px solid #E5E7EB;}}
         [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2,
         [data-testid="stSidebar"] h3 {{color: var(--primary);}}
-        /* O logo nativo (st.logo) vai pra dentro do stSidebarHeader, que o
-           Streamlit renderiza ACIMA de stSidebarNav. Queremos o logo o MAIOR
-           possível — ocupando a largura útil da aba lateral. Desligamos as
-           restrições default de altura/largura que o Streamlit aplica. */
+        /* ── Logo na sidebar: preenche toda a largura disponível ──────────────
+           st.logo() renderiza dentro de stSidebarHeader. O Streamlit aplica
+           max-height inline (~44 px para size="large") e a imagem fica
+           pequena. Aqui removemos todas as restrições de tamanho em cascata,
+           do container até o <img>, para que o logo ocupe a largura total. */
         [data-testid="stSidebarHeader"] {{
-            padding: .25rem .25rem .35rem .25rem !important;
-            max-width: 100% !important;
+            padding: 0.4rem 0.5rem 0.2rem 0.5rem !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+            overflow: visible !important;
         }}
-        [data-testid="stSidebarHeader"] img {{
-            display: block; margin: 0 auto;
-            width: 100% !important; max-width: 100% !important;
-            height: auto !important; max-height: none !important;
-            object-fit: contain;
-        }}
-        [data-testid="stLogo"],
-        [data-testid="stSidebarHeader"] [data-testid="stLogo"] {{
-            height: auto !important; max-height: none !important;
-            width: 100% !important; max-width: 100% !important;
-        }}
-        /* Em alguns temas o stSidebarHeader tem um filho com padding enorme;
-           zera pra o logo encostar nas bordas internas da sidebar. */
+        /* Todos os wrappers intermediários: block, sem altura fixa */
         [data-testid="stSidebarHeader"] > div,
-        [data-testid="stSidebarHeader"] > div > div {{
-            padding-left: 0 !important; padding-right: 0 !important;
-            max-width: 100% !important; width: 100% !important;
+        [data-testid="stSidebarHeader"] > div > div,
+        [data-testid="stSidebarHeader"] > div > div > a,
+        [data-testid="stSidebarHeader"] > div > div > div,
+        [data-testid="stSidebarHeader"] > div > div > a > div {{
+            display: block !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
+            max-height: none !important;
+            min-height: 0 !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            flex: none !important;
+            overflow: visible !important;
+        }}
+        /* O <img> em si: 100 % de largura, altura proporcional */
+        [data-testid="stSidebarHeader"] img,
+        [data-testid="stLogo"] img {{
+            display: block !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
+            max-height: none !important;
+            object-fit: contain !important;
+            margin: 0 !important;
+        }}
+        /* Cobre o caso em que o Streamlit gera um stLogo como elemento raiz */
+        [data-testid="stLogo"] {{
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
+            max-height: none !important;
+            display: block !important;
         }}
         a, a:visited {{color: var(--accent);}}
         /* Botão de recolher/expandir sidebar — centralizado verticalmente na borda (desktop) */

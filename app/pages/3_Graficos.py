@@ -22,8 +22,8 @@ from lib.filters import sidebar_filters, sidebar_footer
 from lib import data
 from lib.downloads import download_buttons
 
-apply_brand("Gráficos · InsightGeoLab AI")
-header("Gráficos · SP-Capital",
+apply_brand("Home · InsightGeoLab AI")
+header("Home · SP-Capital",
        "Gauges YoY, evolução mensal e ranking das naturezas (Cidade de São Paulo)")
 
 f = sidebar_filters()
