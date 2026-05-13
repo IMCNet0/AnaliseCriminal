@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -65,13 +66,24 @@ def _render_hora_dia(mhd_sub: pd.DataFrame, chart_key: str) -> pd.DataFrame:
     )
     fig_hm.update_traces(
         text=texto_pct, texttemplate="%{text}",
+        textfont=dict(size=13),
         hovertemplate="Dia: %{x}<br>Faixa: %{y}<br>Participação: %{text}<extra></extra>",
     )
     fig_hm.update_layout(
         height=420, margin=dict(l=10, r=10, t=10, b=10),
         coloraxis_colorbar=dict(title="%"),
     )
-    fig_hm.update_xaxes(side="top", tickangle=0)
+    fig_hm.update_xaxes(
+        side="top", tickangle=0,
+        tickmode="array",
+        tickvals=list(range(len(pivot_pct.columns))),
+        ticktext=[f"<b>{c}</b>" for c in pivot_pct.columns],
+    )
+    fig_hm.update_yaxes(
+        tickmode="array",
+        tickvals=list(range(len(pivot_pct.index))),
+        ticktext=[f"<b>{c}</b>" for c in pivot_pct.index],
+    )
     st.plotly_chart(fig_hm, use_container_width=True, key=chart_key)
     with st.expander("Tabela de percentuais (linha + coluna Total)", expanded=True):
         tabela = pivot_pct.copy()
@@ -85,13 +97,13 @@ def _render_hora_dia(mhd_sub: pd.DataFrame, chart_key: str) -> pd.DataFrame:
 
 
 def _render_dia_mes_heatmap(df_sub: pd.DataFrame, chart_key: str) -> None:
-    """Heatmap Dia do Mês (1-31) × Faixa Hora + tabela de contagens."""
+    """Heatmap Faixa Hora (linhas) × Dia do Mês 1-31 (colunas) + tabela de contagens."""
     FAIXAS = ["00:00", "00:01–06:00", "06:01–12:00", "12:01–18:00", "18:01–23:59"]
     pivot = (
         df_sub.groupby(["DIA_MES", "FAIXA_HORA"], observed=True)["N"].sum()
         .reset_index()
-        .pivot(index="DIA_MES", columns="FAIXA_HORA", values="N")
-        .reindex(index=range(1, 32), columns=FAIXAS)
+        .pivot(index="FAIXA_HORA", columns="DIA_MES", values="N")
+        .reindex(index=FAIXAS, columns=range(1, 32))
         .fillna(0).astype(int)
     )
     total = int(pivot.values.sum())
@@ -100,26 +112,36 @@ def _render_dia_mes_heatmap(df_sub: pd.DataFrame, chart_key: str) -> None:
         return
     fig = px.imshow(
         pivot.values,
-        x=FAIXAS,
-        y=[str(d) for d in range(1, 32)],
+        x=[str(d) for d in range(1, 32)],
+        y=FAIXAS,
         color_continuous_scale="YlOrRd",
         aspect="auto",
         text_auto=True,
-        labels=dict(x="Faixa de hora", y="Dia do mês", color="Ocorrências"),
+        labels=dict(x="Dia do mês", y="Faixa de hora", color="Ocorrências"),
     )
     fig.update_traces(
-        hovertemplate="Dia %{y} · %{x}<br>Ocorrências: %{z}<extra></extra>",
+        textfont=dict(size=11),
+        hovertemplate="Faixa %{y} · Dia %{x}<br>Ocorrências: %{z}<extra></extra>",
     )
     fig.update_layout(
-        height=680,
+        height=280,
         margin=dict(l=10, r=10, t=10, b=10),
         coloraxis_colorbar=dict(title="N"),
-        yaxis=dict(autorange="reversed", dtick=1),
     )
-    fig.update_xaxes(side="top")
+    fig.update_xaxes(
+        side="top",
+        tickmode="array",
+        tickvals=list(range(31)),
+        ticktext=[f"<b>{d}</b>" for d in range(1, 32)],
+    )
+    fig.update_yaxes(
+        tickmode="array",
+        tickvals=list(range(len(FAIXAS))),
+        ticktext=[f"<b>{fx}</b>" for fx in FAIXAS],
+    )
     st.plotly_chart(fig, use_container_width=True, key=chart_key)
     with st.expander("Tabela de contagens brutas"):
-        pivot.index.name = "Dia"
+        pivot.columns.name = "Dia"
         st.dataframe(pivot, use_container_width=True)
 
 f = sidebar_filters()
@@ -220,16 +242,26 @@ with c1:
                         "NATUREZA_APURADA": "Indicador"},
                 markers=True,
             )
-            # Garante linhas visíveis mesmo quando uma natureza tem gaps
-            # intermitentes. `connectgaps=True` une pontos descontínuos;
-            # `mode="lines+markers"` torna explícito o que px.line já deveria
-            # fazer por default (bug ocasional com categoricals).
             fig.update_traces(
                 mode="lines+markers",
                 connectgaps=True,
-                line=dict(width=2.5),
+                line=dict(width=2.5, shape="spline", smoothing=1.3),
                 marker=dict(size=7),
             )
+            # Linha de tendência linear sobre a soma dos top 5
+            ts_trend = serie_top.groupby("DATA")["N"].sum().sort_index()
+            if len(ts_trend) >= 2:
+                x_num = np.arange(len(ts_trend))
+                coef = np.polyfit(x_num, ts_trend.values, 1)
+                fig.add_scatter(
+                    x=ts_trend.index,
+                    y=np.polyval(coef, x_num),
+                    mode="lines",
+                    name="Tendência (soma top 5)",
+                    line=dict(color="#6b7280", width=2, dash="dash"),
+                    showlegend=True,
+                )
+            fig.update_xaxes(dtick=10 * 24 * 60 * 60 * 1000, tickformat="%d/%m/%Y")
         fig.update_layout(
             height=420, margin=dict(l=10, r=10, t=10, b=10),
             yaxis_title="Ocorrências", xaxis_title=None,
