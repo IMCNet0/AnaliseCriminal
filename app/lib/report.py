@@ -2962,7 +2962,12 @@ def render_pdf(
             raw_t = figs[key].layout.title.text or ""
             nat_titulo = raw_t.split("—")[-1].strip() if "—" in raw_t else raw_t
             if nat_titulo:
-                _pdf_section_title(pdf, _safe_pdf_text(nat_titulo))
+                # Usa a altura real da figura para garantir que título e imagem
+                # fiquem na mesma página (evita imagem órfã na página seguinte)
+                _fw, _fh = _FIG_DIMS.get(key, (1100, 900) if is_calor_key else (1100, 460))
+                est_mm = 180.0 * _fh / _fw
+                _pdf_section_title(pdf, _safe_pdf_text(nat_titulo),
+                                   min_remaining=min(est_mm + 16, 220))
         else:
             _fw, _fh = _FIG_DIMS.get(key, (1100, 460))
             est_mm = 180.0 * _fh / _fw
