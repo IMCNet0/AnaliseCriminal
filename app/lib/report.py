@@ -2905,7 +2905,7 @@ def render_pdf(
         "ranking_dp":               "Ranking por Delegacia (DP)",
         "logradouro_ranking":       "Ranking de Logradouros - Top 20",
     }
-    for key in _per_ind_keys:
+    for key in _hd_nat_keys + _dm_nat_keys + _cal_nat_keys:
         if key in figs:
             raw = figs[key].layout.title.text or key
             chart_titles[key] = _safe_pdf_text(raw)
