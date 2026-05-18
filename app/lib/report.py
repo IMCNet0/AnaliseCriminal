@@ -1008,11 +1008,50 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
     dias_ord   = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
     faixas_ord = ["Madrugada", "Manhã", "Tarde", "Noite"]
 
+    # Normalização dos valores brutos do parquet para os rótulos exibidos
+    _DIA_NORM: dict[str, str] = {
+        "1.DOMINGO":        "Dom",
+        "2.SEGUNDA-FEIRA":  "Seg",
+        "3.TERÇA-FEIRA":    "Ter",
+        "4.QUARTA-FEIRA":   "Qua",
+        "5.QUINTA-FEIRA":   "Qui",
+        "6.SEXTA-FEIRA":    "Sex",
+        "7.SÁBADO":         "Sáb",
+    }
+    _PERIODO_NORM: dict[str, str] = {
+        "De madrugada": "Madrugada",
+        "Pela manhã":   "Manhã",
+        "A tarde":      "Tarde",
+        "A noite":      "Noite",
+    }
+
+    def _norm_dia(v: str) -> str:
+        """Normaliza rótulo de dia da semana do parquet para exibição curta."""
+        for k, short in _DIA_NORM.items():
+            if k in str(v):
+                return short
+        return str(v)
+
+    def _faixa_to_periodo(fh: str) -> str:
+        """Converte string de faixa horária ('00:01-06:00') para período do dia."""
+        s = str(fh)[:2]
+        if s == "00": return "Madrugada"
+        if s == "06": return "Manhã"
+        if s == "12": return "Tarde"
+        if s == "18": return "Noite"
+        return "Outros"
+
     def _matriz_hora_dia(df_mhd: pd.DataFrame, titulo: str) -> Optional[go.Figure]:
-        if df_mhd.empty or not {"FAIXA_HORA", "DIA_SEMANA", "N"}.issubset(df_mhd.columns):
+        # DESC_PERIODO tem valores como "De madrugada", "Pela manhã" — normaliza.
+        # DIA_SEMANA tem valores como "2.SEGUNDA-FEIRA" — normaliza para "Seg".
+        col_p = "DESC_PERIODO" if "DESC_PERIODO" in df_mhd.columns else "FAIXA_HORA"
+        if df_mhd.empty or not {"DIA_SEMANA", col_p, "N"}.issubset(df_mhd.columns):
             return None
+        df_n = df_mhd.copy()
+        df_n["_DIA"]  = df_n["DIA_SEMANA"].map(_norm_dia)
+        df_n["_PER"]  = df_n[col_p].map(lambda x: _PERIODO_NORM.get(str(x), str(x)))
         pivot = (
-            df_mhd.groupby(["DIA_SEMANA", "FAIXA_HORA"], observed=True)["N"]
+            df_n.groupby(["_DIA", "_PER"], observed=True)["N"]
             .sum().unstack(fill_value=0)
         )
         dias   = [x for x in dias_ord   if x in pivot.index]
@@ -1024,7 +1063,7 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
             pivot, text_auto=",d",
             color_continuous_scale="YlOrRd",
             title=titulo,
-            labels={"x": "Faixa Horária", "y": "Dia da Semana", "color": "Ocorrências"},
+            labels={"x": "Período do Dia", "y": "Dia da Semana", "color": "Ocorrências"},
         )
         fig.update_layout(height=320, margin=dict(t=50))
         return fig
@@ -1032,8 +1071,11 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
     def _matriz_dia_mes(df_dm: pd.DataFrame, titulo: str) -> Optional[go.Figure]:
         if df_dm.empty or not {"FAIXA_HORA", "DIA_MES", "N"}.issubset(df_dm.columns):
             return None
+        # dia_mes.parquet não tem DESC_PERIODO — deriva período a partir de FAIXA_HORA
+        df_dm = df_dm.copy()
+        df_dm["PERIODO"] = df_dm["FAIXA_HORA"].map(_faixa_to_periodo)
         pivot = (
-            df_dm.groupby(["FAIXA_HORA", "DIA_MES"], observed=True)["N"]
+            df_dm.groupby(["PERIODO", "DIA_MES"], observed=True)["N"]
             .sum().unstack(fill_value=0)
         )
         faixas = [x for x in faixas_ord if x in pivot.index]
@@ -1047,7 +1089,7 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
             pivot, text_auto=",d",
             color_continuous_scale="YlOrRd",
             title=titulo,
-            labels={"x": "Dia do Mês", "y": "Faixa Horária", "color": "Ocorrências"},
+            labels={"x": "Dia do Mês", "y": "Período do Dia", "color": "Ocorrências"},
         )
         fig.update_layout(height=300, margin=dict(t=50))
         return fig
@@ -2751,23 +2793,22 @@ def render_pdf(
     _hd_nat_keys = sorted(k for k in figs if k.startswith("hora_dia_nat_"))
     _dm_nat_keys = sorted(k for k in figs if k.startswith("hora_dm_nat_"))
     _cal_nat_keys = sorted(k for k in figs if k.startswith("calor_nat_"))
-    _per_ind_keys = _hd_nat_keys + _dm_nat_keys + _cal_nat_keys
 
-    _BASE_ORDER = [
-        # Cap 1 — Resumo
-        "mapa_calor",
-        # Cap 2 — Séries Temporais
-        "serie_overview", "evol_anual", "top_naturezas", "yoy",
-        # Cap 3 — Matrizes (gerais; per-indicador inseridos logo abaixo)
-        "matriz", "matriz_dia_mes",
-        # Cap 4 — Epitâmetro
-        "quando_periodo", "quando_dia_semana",
-        "onde_tipo_local", "onde_local_periodo_heat",
-        "como_conduta", "como_conduta_nat_heat",
-        # Cap 5 — Rankings
-        "ranking_dp", "logradouro_ranking",
-    ]
-    fig_order = _BASE_ORDER + _per_ind_keys
+    # Ordem de capítulos:
+    # CAP.1 Resumo | CAP.2 Séries | CAP.3 Matrizes (gerais + por indicador)
+    # CAP.4 Epitâmetro | CAP.5 Rankings | CAP.6 Mapa de Calor por Indicador
+    fig_order = (
+        ["mapa_calor",
+         "serie_overview", "evol_anual", "top_naturezas", "yoy",
+         "matriz", "matriz_dia_mes"]
+        + _hd_nat_keys
+        + _dm_nat_keys
+        + ["quando_periodo", "quando_dia_semana",
+           "onde_tipo_local", "onde_local_periodo_heat",
+           "como_conduta", "como_conduta_nat_heat",
+           "ranking_dp", "logradouro_ranking"]
+        + _cal_nat_keys
+    )
 
     total_steps = len(fig_order) + 3
 
@@ -2870,6 +2911,7 @@ def render_pdf(
             chart_titles[key] = _safe_pdf_text(raw)
 
     # Mapa de capítulos: chave → (num, titulo) do capítulo que o precede
+    # hora_dia_nat_* e hora_dm_nat_* pertencem ao CAP.3 (sem novo banner de capítulo)
     _chapter_breaks: dict[str, tuple[str, str]] = {
         "mapa_calor":      ("CAP. 1", "Resumo Executivo"),
         "serie_overview":  ("CAP. 2", "Series Temporais"),
@@ -2877,12 +2919,7 @@ def render_pdf(
         "quando_periodo":  ("CAP. 4", "Epitametro de Quintiliano"),
         "ranking_dp":      ("CAP. 5", "Rankings Geograficos"),
     }
-    # Cap 3 — per-indicador: cabeçalho de capítulo ao chegar no primeiro hora_dia
-    if _hd_nat_keys:
-        _chapter_breaks[_hd_nat_keys[0]] = ("CAP. 3", "Matrizes Temporais - por Indicador")
-    elif _dm_nat_keys:
-        _chapter_breaks[_dm_nat_keys[0]] = ("CAP. 3", "Matrizes Temporais - por Indicador")
-    # Cap 6 — mapa de calor por indicador
+    # CAP. 6 — mapa de calor por indicador (aparece após Rankings)
     if _cal_nat_keys:
         _chapter_breaks[_cal_nat_keys[0]] = ("CAP. 6", "Analise por Indicador - Mapa de Calor")
 
