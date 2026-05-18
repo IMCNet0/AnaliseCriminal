@@ -1755,21 +1755,24 @@ def _build_insights_prompt(d: dict) -> str:
     else:
         delta_label = "sem periodo anterior disponivel para comparacao"
 
-    return f"""Voce e um analista senior de seguranca publica do Estado de Sao Paulo, \
-especializado em inteligencia policial e gestao estrategica de recursos. \
-Analise os dados criminais abaixo e produza um texto analitico em **5 a 6 paragrafos**, \
-escrito em portugues formal e objetivo, adequado para um relatorio institucional da SSP-SP \
-destinado a gestores e delegados.
+    return f"""Voce e um analista senior de seguranca publica. Analise os dados criminais abaixo \
+e produza SOMENTE paragrafos analiticos em portugues — sem cabecalhos de documento, \
+sem campos como ASSUNTO, DATA, DESTINATARIO, RELATORIO ou qualquer preambulo de oficio. \
+Comece diretamente com o conteudo analitico.
 
-O texto deve obrigatoriamente:
-1. Contextualizar o volume total e a variacao percentual em relacao ao mesmo periodo do ano anterior
-2. Destacar as naturezas criminais dominantes com percentuais sobre o total
-3. Identificar naturezas em crescimento acelerado ou queda relevante (usar tabela YoY se disponivel)
-4. Analisar o padrao temporal (faixa de hora e dia da semana de maior incidencia)
-5. Se disponivel, mencionar o pico por dia do mes e implicacoes para planejamento de policiamento
-6. Concluir com recomendacoes operacionais especificas (reforco de efetivo, rondas direcionadas, acoes preventivas)
-- Usar negrito (**texto**) para destacar numeros e conclusoes-chave
-- Citar numeros absolutos e percentuais (evite afirmacoes vagas)
+Estruture em **5 a 6 paragrafos** cobrindo obrigatoriamente:
+1. Volume total e variacao percentual YoY com numeros absolutos
+2. Naturezas criminais dominantes com percentuais sobre o total
+3. Naturezas em crescimento acelerado ou queda relevante (use os dados YoY)
+4. Padrao temporal: faixa horaria e dia da semana de maior incidencia
+5. Pico por dia do mes (se disponivel) e implicacoes para escalonamento de efetivo
+6. Recomendacoes operacionais especificas (reforco de efetivo, rondas, acoes preventivas)
+
+Regras de formatacao:
+- Use **negrito** para numeros e conclusoes-chave
+- Cite numeros absolutos E percentuais; evite afirmacoes vagas
+- NAO use listas numeradas — apenas paragrafos corridos
+- NAO inclua nenhum cabecalho, rodape ou campo de documento formal
 
 DADOS DO RELATORIO:
 Periodo analisado: {f.data_ini.strftime('%d/%m/%Y')} a {f.data_fim.strftime('%d/%m/%Y')}
@@ -2322,8 +2325,9 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
         total_sub = d.get("total_subtraidos", 1)
         pct_vp = n_vp / total_sub * 100
         outros_sub = total_sub - n_vp
+        _vp_nota = " <small style='opacity:.6;font-weight:400'>(universo total de subtraídos — sem filtro de natureza)</small>" if f.naturezas else ""
         sections.append(
-            '<section><h2>Onde? — Via Pública (destaque)</h2>'
+            f'<section><h2>Onde? — Via Pública (destaque){_vp_nota}</h2>'
             '<div class="kpi-grid">'
             + _kpi("Via Pública", f"{n_vp:,}".replace(",", "."), "subtraídos em Via Pública")
             + _kpi("% do Total Subtraídos", f"{pct_vp:.1f}%", "proporção em Via Pública")
@@ -2813,6 +2817,7 @@ def render_pdf(
     total_steps = len(fig_order) + 3
 
     fig_pngs: dict[str, bytes] = {}
+    _kaleido_err: str = ""
     for key in fig_order:
         if key not in figs:
             continue
@@ -2821,7 +2826,9 @@ def render_pdf(
         fig_to_export = figs[key]
         try:
             fig_pngs[key] = pio.to_image(fig_to_export, format="png", width=w, height=h, scale=1.5)
-        except Exception:
+        except Exception as _exc:
+            if not _kaleido_err:
+                _kaleido_err = str(_exc)
             if is_calor:
                 try:
                     fig2 = go.Figure(fig_to_export)
@@ -2830,6 +2837,15 @@ def render_pdf(
                 except Exception:
                     pass
         _progress(f"Gráfico: {key}")
+
+    _expected_keys = [k for k in fig_order if k in figs]
+    if _expected_keys and not fig_pngs:
+        raise RuntimeError(
+            f"Falha ao exportar gráficos via kaleido ({len(_expected_keys)} figuras): "
+            f"{_kaleido_err}. "
+            "Verifique se o Chrome está instalado e atualizado, ou tente executar "
+            "`choreo_get_chrome` no terminal e reiniciar o Streamlit."
+        )
 
     # 2. Monta PDF
     _progress("Compondo PDF...")
@@ -2880,11 +2896,13 @@ def render_pdf(
     delta_str = f"{delta:+.1f}% vs. ano ant."
     num_nats = str(len(d["nat_counts"])) if not d["nat_counts"].empty else "0"
 
+    _escopo_short = f"DP {f.dp_cod}" if f.dp_cod else "SP-Capital"
+    _escopo_sub   = escopo[:50] if len(escopo) > len(_escopo_short) else ""
     _pdf_kpi_row(pdf, [
-        ("Total no Periodo",         total_str,   ""),
+        ("Total no Periodo",         total_str,    ""),
         (f"Total em {d['ultimo_ano']}", ult_ano_str, delta_str),
-        ("Naturezas Distintas",      num_nats,    ""),
-        ("Escopo",                   escopo[:30], ""),
+        ("Naturezas Distintas",      num_nats,     ""),
+        ("Escopo",                   _escopo_short, _escopo_sub),
     ], delta=delta)
 
     # Gráficos
@@ -2963,7 +2981,9 @@ def render_pdf(
         n_vp = d.get("n_via_publica", 0)
         total_sub = d.get("total_subtraidos", 1)
         pct_vp = n_vp / total_sub * 100
-        _pdf_section_title(pdf, "Onde? - Via Publica (destaque)")
+        _f = d.get("filtros")
+        _vp_nota = " (universo total de subtraidos, sem filtro de natureza)" if (_f and _f.naturezas) else ""
+        _pdf_section_title(pdf, f"Onde? - Via Publica (destaque){_vp_nota}")
         _pdf_kpi_row(pdf, [
             ("Via Publica",             f"{n_vp:,}".replace(",", "."), "subtraidos em Via Publica"),
             ("% do Total Subtraidos",   f"{pct_vp:.1f}%",             "proporcao Via Publica"),
