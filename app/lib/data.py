@@ -380,6 +380,55 @@ def por_bairro_subtraidos() -> pd.DataFrame:
     return _safe_read(AGG / "por_bairro_subtraidos.parquet")
 
 
+@st.cache_data(show_spinner=False, ttl=3600)
+def logradouro_ranking() -> pd.DataFrame:
+    """Subtraídos agrupados por LOGRADOURO + BAIRRO + RUBRICA + FONTE.
+
+    Fonte: por_bairro_subtraidos.parquet (celulares, veículos e objetos).
+    Não contém DpGeoCod — o filtro geográfico disponível é por BAIRRO.
+    Linhas com LOGRADOURO nulo são descartadas.
+    """
+    df = _safe_read(AGG / "por_bairro_subtraidos.parquet")
+    if df.empty:
+        return df
+    df = df.dropna(subset=["LOGRADOURO"])
+    df["LOGRADOURO"] = df["LOGRADOURO"].astype(str).str.strip().str.upper()
+    df["BAIRRO"] = df["BAIRRO"].astype(str).str.strip().str.title()
+    # Remove entradas claramente inválidas (datas gravadas no campo errado, vazios)
+    df = df[df["LOGRADOURO"].str.len() >= 3]
+    df = df[~df["LOGRADOURO"].str.match(r"^\d{4}-\d{2}-\d{2}")]
+    return df
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def subtraidos_tipolocal_periodo() -> pd.DataFrame:
+    """Subtraídos (celulares + veículos + objetos) agrupados por DESCR_TIPOLOCAL
+    e DESCR_PERIODO, com normalização de capitalização inconsistente.
+
+    Colunas: ANO · MES · DpGeoCod · DESCR_TIPOLOCAL · DESCR_PERIODO · N
+    Devolve DataFrame vazio se todos os arquivos de subtraídos estiverem ausentes.
+    """
+    frames = []
+    for df in (por_celulares(), por_veiculos(), por_objetos()):
+        if df.empty:
+            continue
+        keep = [c for c in ["ANO", "MES", "DpGeoCod", "DESCR_TIPOLOCAL", "DESCR_PERIODO", "N"]
+                if c in df.columns]
+        frames.append(df[keep])
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    for col in ("DESCR_TIPOLOCAL", "DESCR_PERIODO"):
+        if col in out.columns:
+            out[col] = out[col].astype(str).str.strip().str.title()
+            out[col] = out[col].replace(
+                {"Em Hora Incerta": "Hora Incerta", "Nan": None, "": None}
+            )
+    grp = [c for c in ["ANO", "MES", "DpGeoCod", "DESCR_TIPOLOCAL", "DESCR_PERIODO"]
+           if c in out.columns]
+    return out.groupby(grp, as_index=False, observed=True, dropna=False)["N"].sum()
+
+
 @st.cache_data(ttl=3600)
 def naturezas_disponiveis() -> list[str]:
     df = _safe_read(AGG / "cubo_natureza.parquet")

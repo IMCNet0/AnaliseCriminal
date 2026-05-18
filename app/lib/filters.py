@@ -255,10 +255,10 @@ def sidebar_filters(default_naturezas: Optional[list[str]] = None) -> GlobalFilt
 
     col_a, col_b = st.sidebar.columns(2)
     data_ini = col_a.date_input(
-        "Data inicial", value=di_default, key=SS_DATA_INI, format="DD/MM/YYYY",
+        "Data inicial", key=SS_DATA_INI, format="DD/MM/YYYY",
     )
     data_fim = col_b.date_input(
-        "Data final", value=df_default, key=SS_DATA_FIM, format="DD/MM/YYYY",
+        "Data final", key=SS_DATA_FIM, format="DD/MM/YYYY",
     )
     if data_ini > data_fim:
         # Silent clamp — evita mask vazio quando o usuário inverte os campos.

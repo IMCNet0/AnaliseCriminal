@@ -88,13 +88,22 @@ if f.dp_cod:
 
 total_periodo = int(serie_f["N"].sum())
 ultimo_ano = int(serie_f["ANO"].max()) if not serie_f.empty else f.data_fim.year
-total_ultimo_ano = int(serie_f.loc[serie_f["ANO"] == ultimo_ano, "N"].sum())
-anos_unicos = sorted(serie_f["ANO"].unique())
-if len(anos_unicos) >= 2:
-    prev = int(serie_f.loc[serie_f["ANO"] == anos_unicos[-2], "N"].sum())
-    delta_yoy = (total_ultimo_ano - prev) / prev * 100 if prev else 0.0
-else:
-    delta_yoy = 0.0
+
+# "Total em XXXX" soma o ano inteiro (todos os meses disponíveis),
+# filtrado apenas por natureza — não pelo intervalo de datas da sidebar.
+serie_nat = serie.loc[f.mask_natureza(serie)]
+total_ultimo_ano = int(serie_nat.loc[serie_nat["ANO"] == ultimo_ano, "N"].sum())
+
+# YoY: compara os mesmos meses disponíveis no ano atual vs ano anterior
+# (sempre ultimo_ano - 1, independente do filtro de data da sidebar).
+prev_ano = ultimo_ano - 1
+meses_atual = serie_nat.loc[serie_nat["ANO"] == ultimo_ano, "MES"].unique()
+prev = int(
+    serie_nat.loc[
+        (serie_nat["ANO"] == prev_ano) & (serie_nat["MES"].isin(meses_atual)), "N"
+    ].sum()
+)
+delta_yoy = (total_ultimo_ano - prev) / prev * 100 if prev else 0.0
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Total no período", f"{total_periodo:,}".replace(",", "."))

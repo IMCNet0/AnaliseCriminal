@@ -809,3 +809,156 @@ ROUBO - OUTROS em Bom Retiro (sjoin): 37  ← bate com o KPI
 - **`float64` com `.0` em chaves inteiras.** Colunas como `DpGeoCod` saem do pipeline como `float64` (para acomodar NaN durante o sjoin). `.astype("string")` gera `"10102.0"`. Sempre normalizar via `_norm_dp_cod()` antes de comparar ou salvar em `session_state`.
 - **Amostra ≠ dados para uso em campo.** A amostra de 5k/mês é adequada para mapa exploratório, mas inutilizável para análise por DP pequena. Em ambiente local com base completa disponível, `pontos()` deve preferir a base completa.
 
+---
+
+## 2026-05-18 — Relatório completo + refinamentos visuais
+
+**Sessão:** 2026-05-18
+**Contexto:** Expansão do módulo de relatório para cobrir todos os indicadores das abas do portal, melhorias visuais nos gráficos e correção de escopo geográfico no ranking de logradouros.
+
+---
+
+### A. Aba Gráficos (3_Graficos.py) — Epitâmetro de Quintiliano completo
+
+A aba foi reformulada para responder as cinco perguntas do Epitâmetro de Quintiliano (Quem/O quê, Quando, Onde, Como, Quanto) com visualizações dedicadas:
+
+- **Quando? — Período do dia:** barras agrupadas por `DESC_PERIODO` derivado de `FAIXA_HORA` via `_faixa_to_periodo()` (fallback quando `DESC_PERIODO` é nulo).
+- **Quando? — Dia da semana:** barras coloridas por natureza via `px.bar(barmode="stack", color="NATUREZA_APURADA")`.
+- **Onde? — Tipo de local:** fonte `subtraidos_tipolocal_periodo()` (col. `DESCR_TIPOLOCAL`), respeitando filtro de DP via `DpGeoCod`; Via Pública isolada em KPI; restante em barras empilhadas. Normalização: excluir "VIA PÚBLICA" do gráfico e exibir o KPI separado.
+- **Onde? — Local × Período:** heatmap `px.imshow` tipo-local × DESC_PERIODO.
+- **Como? — Conduta criminal:** fonte `serie_conduta()` (col. `DESCR_CONDUTA`), excluindo a categoria "Outros" do gráfico por ser excessivamente dominante.
+- **Como? — Conduta × Natureza:** heatmap cruzado.
+
+Adicionada produtividade policial (aba dedicada) e reordenação da navegação nas versões anteriores a esta sessão.
+
+---
+
+### B. Relatório completo (app/lib/report.py + 7_Relatorio.py)
+
+#### B.1 — `gather(f)`: novos dados coletados
+
+Adicionado à função `gather()`:
+
+| Chave retornada | Fonte | Filtro de DP |
+|---|---|---|
+| `tlp_f` | `subtraidos_tipolocal_periodo()` | Sim (DpGeoCod disponível) |
+| `n_via_publica` | derivado de `tlp_f` | — |
+| `total_subtraidos` | derivado de `tlp_f` | — |
+| `cond_f` | `serie_conduta()` | Não (não tem DpGeoCod) |
+| `log_f` | `logradouro_ranking()` | Omitido quando dp_cod ativo |
+| `dp_rank_nat` | cruzamento `dp_f` × top DPs | Por `DpGeoDes` |
+
+**DP pinning em `gather()`:** Após calcular `dp_rank`, se `f.dp_cod` estiver ativo, a DP selecionada é sempre posicionada na primeira linha do ranking — mesmo que não esteja no top-15 por volume. A DP é buscada no `dp_f` completo e inserida antes das demais.
+
+**`dp_rank_nat`:** Calculado cruzando `dp_f` com as DPs do `dp_rank` (match por `DpGeoDes`), agrupando por `[DpGeoDes, NATUREZA_APURADA]`. Alimenta o gráfico de ranking de DP com naturezas empilhadas.
+
+#### B.2 — `build_figures(d)`: novas visualizações
+
+**`serie_overview`** (substitui os antigos `serie_total` + `evolucao_mensal`):
+- Painel duplo via `make_subplots(rows=1, cols=2)`.
+- Esquerdo: área empilhada por natureza (`stackgroup="one"`, `line_shape="spline"`, `smoothing=1.3`).
+- Direito: linhas por natureza (`mode="lines+markers"`, `line_shape="spline"`, `smoothing=1.3`).
+- Eixo X: `dtick=14*24*60*60*1000 ms` (quinzena em ms) + `tickformat="%b\n%Y"` + `tickangle=-45`.
+- Legenda compartilhada horizontal (`y=-0.28`), tamanho 500 px de altura.
+
+**`ranking_dp`** (reformulado como barras empilhadas por natureza):
+- Usa `dp_rank_nat` com `px.bar(barmode="stack", color="NATUREZA_APURADA")`.
+- Preserva a ordem do `dp_rank` via `pd.Categorical` com `ordered=True`.
+- **Destaque visual da DP do recorte:** `fig.add_shape(type="rect", y0=-0.48, y1=0.48)` com borda azul `#1565C0` e fundo semitransparente sobre a primeira categoria (índice 0 = DP pinada). `fig.add_annotation(x=1.01, y=0)` com texto "★ recorte" à direita da barra.
+- Tabela "Top 15 Delegacias" **removida** completamente do HTML, PDF e preview.
+
+**Novas figuras adicionadas:**
+
+| Chave | Descrição | Dados |
+|---|---|---|
+| `quando_periodo` | Barras por período do dia, empilhadas por natureza | `mhd_f` com DESC_PERIODO |
+| `quando_dia_semana` | Barras por dia da semana, empilhadas por natureza | `mhd_f` |
+| `onde_tipo_local` | Barras horizontais por DESCR_TIPOLOCAL (exceto Via Pública) | `tlp_f` |
+| `onde_local_periodo_heat` | Heatmap tipo-local × período | `tlp_f` |
+| `como_conduta` | Barras por conduta criminal (exceto "Outros") | `cond_f` |
+| `como_conduta_nat_heat` | Heatmap conduta × natureza | `cond_f` |
+| `logradouro_ranking` | Barras horizontais top-20 logradouros | `log_f` |
+
+**Legenda de logradouros limitada ao top-5 RUBRICA:** Categorias além das 5 maiores são consolidadas em "Outros" antes de plotar, evitando a explosão de cores na legenda.
+
+#### B.3 — `render_html()`: ordem e seções
+
+Ordem das seções no HTML atualizada:
+```
+serie_overview → evol_anual → top_naturezas → yoy → ranking_dp →
+mapa_calor → matriz → matriz_dia_mes → quando_periodo →
+quando_dia_semana → [bloco KPI Via Pública] → onde_tipo_local →
+onde_local_periodo_heat → como_conduta → como_conduta_nat_heat →
+logradouro_ranking
+```
+
+Bloco KPI "Onde? — Via Pública" injetado antes de `onde_tipo_local` com 4 cartões: n_via_publica, % do total, demais locais, total_subtraidos.
+
+#### B.4 — `render_pdf()`: dims e ordem
+
+`_FIG_DIMS` atualizado:
+```python
+"serie_overview": (1400, 520),   # substitui serie_total + evolucao_mensal
+"matriz_dia_mes": (1000, 360),
+"quando_periodo": (1100, 360),
+"quando_dia_semana": (1100, 360),
+"onde_tipo_local": (1100, 480),
+"onde_local_periodo_heat": (1100, 460),
+"como_conduta": (1100, 480),
+"como_conduta_nat_heat": (1100, 440),
+"logradouro_ranking": (1100, 620),
+```
+
+Seção "Tabela Ranking DP" removida do PDF.
+
+#### B.5 — `7_Relatorio.py` (página)
+
+- `fig_labels` atualizado para cobrir as 15 visualizações.
+- Bloco de KPI Via Pública (3 métricas) exibido quando `d["total_subtraidos"] > 0`.
+- Bloco de tabela `dp_rank` **removido** do preview inline.
+
+---
+
+### C. Correção: ranking de logradouros fora do recorte geográfico
+
+**Problema.** `logradouro_ranking()` lê `por_bairro_subtraidos.parquet`, que **não contém `DpGeoCod`**. Quando uma DP estava selecionada na sidebar, o gráfico exibia todos os logradouros de SP-Capital em vez do escopo da DP — porque não há como filtrar a tabela por DP nessa fonte.
+
+**Fix.** Em `gather()`, a carga de `log_f` é completamente ignorada quando `f.dp_cod` está ativo:
+```python
+if not f.dp_cod:
+    _df_log_r = _data.logradouro_ranking()
+    ...
+else:
+    log_f = pd.DataFrame()  # omite a figura no relatório
+```
+
+A figura `logradouro_ranking` simplesmente não é gerada no `build_figures()` quando `log_f` está vazio. Um aviso informativo é exibido na aba Rankings (`4_Rankings.py`) explicando que a granularidade de DP não está disponível nessa fonte.
+
+---
+
+### D. Refinamentos visuais (Séries Temporais + Gráficos)
+
+- **Curvas suavisadas:** `line_shape="spline"` com `smoothing=1.3` em todas as linhas de série temporal.
+- **Ticks quinzenais:** `dtick=14*24*60*60*1000` ms nos eixos de data, mesmo com dados mensais — dá detalhe visual a cada 14 dias.
+- **Realce fim de semana nas matrizes:** coluna Sábado/Domingo com fundo diferenciado em `px.imshow`.
+- **Diferenciação por natureza:** todos os gráficos de barras e linhas usam `color="NATUREZA_APURADA"` com `px.colors.qualitative.Set2` quando a coluna está disponível. Fallback para cor única quando não está.
+- **Legendas e títulos:** altura e margens ajustadas para que títulos e legendas horizontais não sejam cortados em nenhum gráfico.
+
+---
+
+### Arquivos modificados nesta sessão
+
+| Arquivo | Tipo | Descrição |
+|---|---|---|
+| `app/lib/report.py` | modificado | gather/build_figures/render_html/render_pdf expandidos com todos os indicadores das abas |
+| `app/pages/7_Relatorio.py` | modificado | fig_labels atualizado, bloco KPI Via Pública, tabela dp_rank removida |
+| `app/pages/3_Graficos.py` | modificado | Epitâmetro completo: Quando/Onde/Como com novas visualizações |
+| `app/pages/4_Rankings.py` | modificado | Aviso sobre logradouros sem granularidade de DP |
+
+### Heurísticas adicionadas
+
+- **`por_bairro_subtraidos.parquet` não tem DpGeoCod.** A fonte de logradouros/subtraídos não permite filtro por delegacia. Quando um recorte de DP está ativo, omitir o ranking de logradouros ou avisar o usuário explicitamente.
+- **Highlights em eixos categóricos do Plotly:** usar `add_shape(yref="y", y0=-0.48, y1=0.48)` para realçar a primeira categoria (índice 0) com precisão — frações de 0.5 centralizam entre categorias, ±0.48 ficam dentro dos limites da barra.
+- **Painel duplo `make_subplots`:** `legendgroup=natureza` + `showlegend=False` no segundo trace de cada natureza evita entradas duplicadas na legenda compartilhada.
+- **Spline em dados mensais:** `line_shape="spline"` com `smoothing=1.3` cria curvatura visual mesmo em pontos mensais espaçados — melhora a percepção de tendência sem alterar os dados.
+

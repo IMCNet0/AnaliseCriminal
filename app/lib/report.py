@@ -126,6 +126,42 @@ def gather(f: GlobalFilters) -> dict:
     else:
         dp_rank = pd.DataFrame()
 
+    # Pin selected DP at the top for immediate comparison
+    if f.dp_cod and not dp_rank.empty and "DpGeoCod" in dp_rank.columns:
+        _sel_key = str(f.dp_cod).strip()
+        _r_nums = pd.to_numeric(dp_rank["DpGeoCod"], errors="coerce")
+        _r_valid = _r_nums.dropna()
+        if not _r_valid.empty and (_r_valid == _r_valid.astype("int64")).all():
+            _r_norm = _r_nums.astype("Int64").astype("string")
+        else:
+            _r_norm = dp_rank["DpGeoCod"].astype("string").str.strip()
+        _r_sel = _r_norm == _sel_key
+        if _r_sel.any():
+            dp_rank = pd.concat([dp_rank[_r_sel], dp_rank[~_r_sel]], ignore_index=True)
+        elif not dp_f.empty and "DpGeoCod" in dp_f.columns:
+            _f_nums = pd.to_numeric(dp_f["DpGeoCod"], errors="coerce")
+            _f_valid = _f_nums.dropna()
+            if not _f_valid.empty and (_f_valid == _f_valid.astype("int64")).all():
+                _f_norm = _f_nums.astype("Int64").astype("string")
+            else:
+                _f_norm = dp_f["DpGeoCod"].astype("string").str.strip()
+            _f_rows = dp_f.loc[_f_norm == _sel_key]
+            if not _f_rows.empty:
+                _grp2 = [c for c in ["DpGeoCod", "DpGeoDes"] if c in _f_rows.columns]
+                _sel_total = _f_rows.groupby(_grp2, as_index=False, observed=True)["N"].sum()
+                dp_rank = pd.concat([_sel_total, dp_rank.head(14)], ignore_index=True)
+
+    # Breakdown por natureza das DPs do ranking (barras empilhadas no relatório)
+    dp_rank_nat = pd.DataFrame()
+    if (not dp_rank.empty and "DpGeoDes" in dp_rank.columns
+            and not dp_f.empty and "DpGeoDes" in dp_f.columns
+            and "NATUREZA_APURADA" in dp_f.columns):
+        _top_des = dp_rank["DpGeoDes"].dropna().tolist()
+        dp_rank_nat = (
+            dp_f[dp_f["DpGeoDes"].isin(_top_des)]
+            .groupby(["DpGeoDes", "NATUREZA_APURADA"], as_index=False, observed=True)["N"].sum()
+        )
+
     # Todos os DPs (para o mapa coroplético — sem limite de top 15)
     if not dp_f.empty and "DpGeoCod" in dp_f.columns:
         dp_all = (
@@ -171,6 +207,45 @@ def gather(f: GlobalFilters) -> dict:
             .sum().reset_index()
         )
 
+    # Quintiliano — Onde (subtraídos tipolocal/periodo)
+    _df_tlp = _data.subtraidos_tipolocal_periodo()
+    if not _df_tlp.empty:
+        _tlp_mask = f.mask_date(_df_tlp)
+        if f.dp_cod and "DpGeoCod" in _df_tlp.columns:
+            _tlp_mask &= f.mask_dp(_df_tlp)
+        tlp_f = _df_tlp.loc[_tlp_mask].copy()
+        _vp_agg = tlp_f.groupby("DESCR_TIPOLOCAL", as_index=False, observed=True)["N"].sum() if not tlp_f.empty and "DESCR_TIPOLOCAL" in tlp_f.columns else pd.DataFrame()
+        if not _vp_agg.empty:
+            _vp_row = _vp_agg[_vp_agg["DESCR_TIPOLOCAL"].str.strip().str.lower() == "via pública"]
+            n_via_publica = int(_vp_row["N"].sum())
+            total_subtraidos = int(_vp_agg["N"].sum())
+        else:
+            n_via_publica = 0
+            total_subtraidos = 0
+    else:
+        tlp_f = pd.DataFrame()
+        n_via_publica = 0
+        total_subtraidos = 0
+
+    # Quintiliano — Como (conduta criminal)
+    _df_cond = _data.serie_conduta()
+    if not _df_cond.empty:
+        _cond_mask = f.mask_date(_df_cond) & f.mask_natureza(_df_cond)
+        cond_f = _df_cond.loc[_cond_mask].copy()
+    else:
+        cond_f = pd.DataFrame()
+
+    # Logradouro ranking — omitido quando DP selecionada (fonte não tem DpGeoCod)
+    if not f.dp_cod:
+        _df_log_r = _data.logradouro_ranking()
+        if not _df_log_r.empty:
+            _log_mask = f.mask_date(_df_log_r)
+            log_f = _df_log_r.loc[_log_mask].copy()
+        else:
+            log_f = pd.DataFrame()
+    else:
+        log_f = pd.DataFrame()
+
     # Centro/zoom do mapa para o DP selecionado (fallback: SP-Capital)
     dp_map_center = _dp_map_center(f.dp_cod)
 
@@ -199,6 +274,12 @@ def gather(f: GlobalFilters) -> dict:
         "evol_anual": evol_anual,
         "d_prev_ini": d_prev_ini,
         "d_prev_fim": d_prev_fim,
+        "tlp_f": tlp_f,
+        "cond_f": cond_f,
+        "log_f": log_f,
+        "n_via_publica": n_via_publica,
+        "total_subtraidos": total_subtraidos,
+        "dp_rank_nat": dp_rank_nat,
     }
 
 
@@ -735,20 +816,63 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
     figs: dict[str, go.Figure] = {}
     _PALETTE = px.colors.qualitative.Set2
 
-    # 1) Evolução mensal — top 5 naturezas
+    # 1+6) Tendência + Evolução mensal — lado a lado, spline suavizado, por natureza
     if not d["mensal"].empty:
-        fig = px.line(
-            d["mensal"], x="DATA", y="N", color="NATUREZA_APURADA",
-            title="Evolução Mensal — Top 5 Naturezas",
-            labels={"N": "Ocorrências", "DATA": "Mês", "NATUREZA_APURADA": "Natureza"},
-            color_discrete_sequence=_PALETTE,
+        from plotly.subplots import make_subplots as _make_subplots
+        _mensal = d["mensal"].copy()
+        _nats_ord = (
+            _mensal.groupby("NATUREZA_APURADA")["N"].sum()
+            .sort_values(ascending=False).index.tolist()
         )
-        fig.update_traces(mode="lines+markers", marker_size=4)
-        fig.update_layout(
-            legend=dict(orientation="h", yanchor="bottom", y=-0.35, x=0),
-            margin=dict(t=50, b=80),
+        _color_map = {nat: _PALETTE[i % len(_PALETTE)] for i, nat in enumerate(_nats_ord)}
+        _dtick_ms = 14 * 24 * 60 * 60 * 1000  # quinzena em ms
+
+        fig_ov = _make_subplots(
+            rows=1, cols=2,
+            subplot_titles=(
+                "Tendência Mensal — Total por Natureza (área empilhada)",
+                "Evolução Mensal — Linhas por Natureza",
+            ),
+            shared_yaxes=False,
+            horizontal_spacing=0.08,
         )
-        figs["evolucao_mensal"] = fig
+        _shown = set()
+        for nat in _nats_ord:
+            _grp = _mensal[_mensal["NATUREZA_APURADA"] == nat].sort_values("DATA")
+            _c = _color_map[nat]
+            _sl = nat not in _shown
+            _shown.add(nat)
+            fig_ov.add_trace(go.Scatter(
+                x=_grp["DATA"], y=_grp["N"],
+                name=nat, legendgroup=nat, showlegend=_sl,
+                line=dict(color=_c, shape="spline", smoothing=1.3, width=1.5),
+                stackgroup="one", fillcolor=_c, opacity=0.85,
+                hovertemplate=f"<b>{nat}</b><br>%{{x|%b/%Y}}<br>%{{y:,.0f}} oc.<extra></extra>",
+            ), row=1, col=1)
+            fig_ov.add_trace(go.Scatter(
+                x=_grp["DATA"], y=_grp["N"],
+                name=nat, legendgroup=nat, showlegend=False,
+                mode="lines+markers",
+                line=dict(color=_c, shape="spline", smoothing=1.3, width=2),
+                marker=dict(size=4, color=_c),
+                hovertemplate=f"<b>{nat}</b><br>%{{x|%b/%Y}}<br>%{{y:,.0f}} oc.<extra></extra>",
+            ), row=1, col=2)
+
+        for _ci in [1, 2]:
+            fig_ov.update_xaxes(
+                dtick=_dtick_ms, tickformat="%b\n%Y", tickangle=-45,
+                row=1, col=_ci,
+            )
+        fig_ov.update_yaxes(title_text="Ocorrências", row=1, col=1)
+        fig_ov.update_yaxes(title_text="Ocorrências", row=1, col=2)
+        fig_ov.update_layout(
+            height=500,
+            margin=dict(l=10, r=10, t=65, b=130),
+            legend=dict(orientation="h", y=-0.28, x=0, traceorder="normal",
+                        font=dict(size=11)),
+            hovermode="x unified",
+        )
+        figs["serie_overview"] = fig_ov
 
     # 2) Top 20 naturezas — barras horizontais
     if not d["nat_counts"].empty:
@@ -794,16 +918,67 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
         )
         figs["yoy"] = fig
 
-    # 4) Ranking por DP
+    # 4) Ranking por DP — empilhado por natureza (DP selecionada sempre 1ª + destaque)
     if not d["dp_rank"].empty:
-        rev = d["dp_rank"].iloc[::-1]
-        fig = px.bar(
-            rev, x="N", y="DpGeoDes", orientation="h",
-            title="Ranking por Delegacia (DP) — Top 15 no Período",
-            labels={"N": "Ocorrências", "DpGeoDes": "Delegacia"},
-            color="N", color_continuous_scale="Blues",
-        )
-        fig.update_layout(height=480, showlegend=False, margin=dict(t=50, l=220))
+        _f_obj_dp = d.get("filtros")
+        _dp_pinned = bool(_f_obj_dp and getattr(_f_obj_dp, "dp_cod", None))
+        _dp_rn = d.get("dp_rank_nat", pd.DataFrame())
+        if not _dp_rn.empty and "NATUREZA_APURADA" in _dp_rn.columns and "DpGeoDes" in _dp_rn.columns:
+            _order_des = d["dp_rank"]["DpGeoDes"].dropna().tolist()
+            _dp_rn["DpGeoDes"] = pd.Categorical(
+                _dp_rn["DpGeoDes"], categories=_order_des, ordered=True,
+            )
+            fig = px.bar(
+                _dp_rn.sort_values(["DpGeoDes", "NATUREZA_APURADA"]),
+                x="N", y="DpGeoDes",
+                color="NATUREZA_APURADA",
+                orientation="h", barmode="stack",
+                title="Ranking por Delegacia (DP) — Top 15 no Período (por natureza)",
+                labels={"N": "Ocorrências", "DpGeoDes": "Delegacia",
+                        "NATUREZA_APURADA": "Natureza"},
+                color_discrete_sequence=_PALETTE,
+                category_orders={"DpGeoDes": _order_des},
+            )
+            fig.update_layout(
+                height=max(480, 32 * len(_order_des) + 120),
+                yaxis=dict(autorange="reversed"),
+                margin=dict(t=50, l=220, r=80, b=80),
+                legend=dict(orientation="h", y=-0.15, x=0, font=dict(size=11)),
+            )
+        else:
+            rev = d["dp_rank"].iloc[::-1]
+            fig = px.bar(
+                rev, x="N", y="DpGeoDes", orientation="h",
+                title="Ranking por Delegacia (DP) — Top 15 no Período",
+                labels={"N": "Ocorrências", "DpGeoDes": "Delegacia"},
+                color="N", color_continuous_scale="Blues",
+            )
+            fig.update_layout(height=480, showlegend=False, margin=dict(t=50, l=220, r=80))
+
+        # Destaca visualmente a DP do filtro (sempre em 1ª posição)
+        if _dp_pinned and not d["dp_rank"].empty:
+            _pinned_des = d["dp_rank"].iloc[0].get("DpGeoDes", "")
+            fig.add_shape(
+                type="rect",
+                xref="paper", yref="y",
+                x0=0, x1=1,
+                y0=-0.48, y1=0.48,   # índice 0 = primeira categoria
+                line=dict(color="#1565C0", width=2.5),
+                fillcolor="rgba(21, 101, 192, 0.07)",
+                layer="below",
+            )
+            fig.add_annotation(
+                x=1.01, y=0,          # à direita da primeira barra
+                xref="paper", yref="y",
+                text="★ recorte",
+                showarrow=False,
+                font=dict(color="#1565C0", size=11, family="Arial"),
+                xanchor="left", yanchor="middle",
+                bgcolor="rgba(255,255,255,0.85)",
+                bordercolor="#1565C0",
+                borderwidth=1,
+                borderpad=3,
+            )
         figs["ranking_dp"] = fig
 
     # 5) Evolução anual por natureza (área empilhada)
@@ -823,18 +998,6 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
                 margin=dict(t=50, b=100),
             )
             figs["evol_anual"] = fig
-
-    # 6) Série mensal total (tendência)
-    if not d["serie_total"].empty:
-        fig = px.area(
-            d["serie_total"], x="DATA", y="N",
-            title="Tendência Mensal — Total de Ocorrências",
-            labels={"N": "Ocorrências", "DATA": "Mês"},
-            color_discrete_sequence=["#0C2B4E"],
-        )
-        fig.update_traces(fill="tozeroy", fillcolor="rgba(12,43,78,0.15)")
-        fig.update_layout(margin=dict(t=50))
-        figs["serie_total"] = fig
 
     # 9) Mapa de calor geral
     _calor_fig = _build_calor_figure(d, radius=calor_radius, opacity=calor_opacity)
@@ -957,6 +1120,345 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
                                     f"Dia do Mês × Faixa Horária — {nat}")
             if fig_d:
                 figs[f"hora_dm_nat_{slug}"] = fig_d
+
+
+    # ── Quintiliano — Quando? (Período do dia + Dia da semana) ─────────────
+    _ORDEM_PER = ["De Madrugada", "Pela Manhã", "A Tarde", "A Noite"]
+    _CORES_PER = {
+        "De Madrugada": "#1e3a5f",
+        "Pela Manhã":   "#f59e0b",
+        "A Tarde":      "#ef4444",
+        "A Noite":      "#6d28d9",
+    }
+
+    def _faixa_to_periodo_rpt(faixa: str) -> str:
+        hora = faixa.split(chr(8211))[0].split("–")[0].strip()
+        if hora in ("00:00", "00:01"): return "De Madrugada"
+        if hora.startswith("06"): return "Pela Manhã"
+        if hora.startswith("12"): return "A Tarde"
+        if hora.startswith("18"): return "A Noite"
+        return "De Madrugada"
+
+    _mhd = d.get("mhd_f", pd.DataFrame())
+    if not _mhd.empty and {"FAIXA_HORA", "DIA_SEMANA", "N"}.issubset(_mhd.columns):
+        _hdm_per = _mhd.copy()
+        if "DESC_PERIODO" in _hdm_per.columns:
+            _nulos = _hdm_per["DESC_PERIODO"].isna() | (_hdm_per["DESC_PERIODO"].astype(str).str.strip() == "")
+            if _nulos.any():
+                _hdm_per.loc[_nulos, "DESC_PERIODO"] = (
+                    _hdm_per.loc[_nulos, "FAIXA_HORA"].astype(str).str.strip().map(_faixa_to_periodo_rpt)
+                )
+            _hdm_per["DESC_PERIODO"] = _hdm_per["DESC_PERIODO"].astype(str).str.strip().str.title()
+        else:
+            _hdm_per["DESC_PERIODO"] = _hdm_per["FAIXA_HORA"].astype(str).str.strip().map(_faixa_to_periodo_rpt)
+
+        # Período do dia: empilhado por natureza (se disponível)
+        _has_nat_per = "NATUREZA_APURADA" in _hdm_per.columns
+        if _has_nat_per:
+            _per_nat = (
+                _hdm_per.groupby(["DESC_PERIODO", "NATUREZA_APURADA"],
+                                  as_index=False, observed=True)["N"].sum()
+                .dropna(subset=["DESC_PERIODO"])
+            )
+            _per_nat["DESC_PERIODO"] = _per_nat["DESC_PERIODO"].astype(str)
+            _per_nat["_ord"] = _per_nat["DESC_PERIODO"].map(
+                {v: i for i, v in enumerate(_ORDEM_PER)}
+            ).fillna(99)
+            _per_order = (
+                _per_nat.groupby("DESC_PERIODO")["_ord"].first()
+                .sort_values().index.tolist()[::-1]
+            )
+            fig_per = px.bar(
+                _per_nat.sort_values(["_ord", "NATUREZA_APURADA"], ascending=[False, True]),
+                x="N", y="DESC_PERIODO",
+                color="NATUREZA_APURADA",
+                orientation="h", barmode="stack",
+                labels={"N": "Ocorrências", "DESC_PERIODO": "Período",
+                        "NATUREZA_APURADA": "Natureza"},
+                color_discrete_sequence=_PALETTE,
+                category_orders={"DESC_PERIODO": _per_order},
+                title="Quando? — Período do dia por natureza",
+            )
+            fig_per.update_layout(
+                height=340,
+                margin=dict(l=10, r=10, t=45, b=80),
+                xaxis_title="Ocorrências", yaxis_title=None,
+                legend=dict(orientation="h", y=-0.22, x=0, font=dict(size=11)),
+            )
+        else:
+            _per_agg = (
+                _hdm_per.groupby("DESC_PERIODO", as_index=False, observed=True)["N"].sum()
+                .dropna(subset=["DESC_PERIODO"])
+            )
+            _per_agg["DESC_PERIODO"] = _per_agg["DESC_PERIODO"].astype(str)
+            _per_agg["_ord"] = _per_agg["DESC_PERIODO"].map(
+                {v: i for i, v in enumerate(_ORDEM_PER)}
+            ).fillna(99)
+            _per_agg = _per_agg.sort_values("_ord", ascending=False)
+            _total_per = _per_agg["N"].sum() or 1
+            _per_agg["PCT"] = _per_agg["N"] / _total_per * 100
+            _per_agg["COR"] = _per_agg["DESC_PERIODO"].map(_CORES_PER).fillna("#9ca3af")
+            fig_per = go.Figure(go.Bar(
+                x=_per_agg["N"], y=_per_agg["DESC_PERIODO"], orientation="h",
+                marker_color=_per_agg["COR"].tolist(),
+                text=[f"{n:,.0f} ({p:.1f}%)".replace(",", ".")
+                      for n, p in zip(_per_agg["N"], _per_agg["PCT"])],
+                textposition="outside",
+            ))
+            fig_per.update_layout(
+                height=320, showlegend=False,
+                margin=dict(l=10, r=120, t=45, b=10),
+                xaxis_title="Ocorrências", yaxis_title=None,
+                title=dict(text="Quando? — Período do dia", font=dict(size=13)),
+            )
+        figs["quando_periodo"] = fig_per
+
+        # Dia da semana: empilhado por natureza + destaque fim de semana
+        _has_nat_dia = "NATUREZA_APURADA" in _mhd.columns
+        if _has_nat_dia:
+            _dia_nat = (
+                _mhd.copy()
+                .assign(
+                    DIA_ORD=lambda df_: df_["DIA_SEMANA"].str.extract(r"^(\d+)\.")[0].astype(float),
+                    DIA_LABEL=lambda df_: df_["DIA_SEMANA"].str.replace(r"^\d+\.", "", regex=True).str.title(),
+                )
+            )
+            _dia_nat = (
+                _dia_nat.groupby(["DIA_SEMANA", "DIA_ORD", "DIA_LABEL", "NATUREZA_APURADA"],
+                                  as_index=False, observed=True)["N"].sum()
+                .sort_values(["DIA_ORD", "NATUREZA_APURADA"])
+            )
+            _dia_order_labels = (
+                _dia_nat.drop_duplicates("DIA_ORD")
+                .sort_values("DIA_ORD")["DIA_LABEL"].tolist()
+            )
+            fig_dia = px.bar(
+                _dia_nat,
+                x="DIA_LABEL", y="N",
+                color="NATUREZA_APURADA",
+                barmode="stack",
+                labels={"DIA_LABEL": "", "N": "Ocorrências", "NATUREZA_APURADA": "Natureza"},
+                color_discrete_sequence=_PALETTE,
+                category_orders={"DIA_LABEL": _dia_order_labels},
+                title="Quando? — Dia da semana por natureza",
+            )
+            # Destaca fim de semana com linha/anotação
+            _fds_labels = [_dia_order_labels[0], _dia_order_labels[-1]] if len(_dia_order_labels) >= 2 else []
+            for _lbl in _fds_labels:
+                fig_dia.add_vrect(
+                    x0=_lbl, x1=_lbl,
+                    fillcolor="#dc2626", opacity=0.08,
+                    layer="below", line_width=0,
+                )
+            fig_dia.update_layout(
+                height=380,
+                margin=dict(l=10, r=10, t=45, b=80),
+                xaxis_title=None, yaxis_title="Ocorrências",
+                legend=dict(orientation="h", y=-0.22, x=0, font=dict(size=11)),
+            )
+        else:
+            _dia_agg = _mhd.groupby("DIA_SEMANA", as_index=False, observed=True)["N"].sum()
+            _dia_agg["DIA_ORD"] = _dia_agg["DIA_SEMANA"].str.extract(r"^(\d+)\.")[0].astype(float)
+            _dia_agg["DIA_LABEL"] = _dia_agg["DIA_SEMANA"].str.replace(r"^\d+\.", "", regex=True).str.title()
+            _dia_agg = _dia_agg.sort_values("DIA_ORD")
+            _total_dia = _dia_agg["N"].sum() or 1
+            _dia_agg["PCT"] = _dia_agg["N"] / _total_dia * 100
+            _cores_dia = [
+                "#dc2626" if int(d_) in (1, 7) else "#3b82f6"
+                for d_ in _dia_agg["DIA_ORD"].fillna(0).astype(int).tolist()
+            ]
+            fig_dia = go.Figure(go.Bar(
+                x=_dia_agg["DIA_LABEL"], y=_dia_agg["N"],
+                marker_color=_cores_dia,
+                text=[f"{n:,.0f} ({p:.1f}%)".replace(",", ".")
+                      for n, p in zip(_dia_agg["N"], _dia_agg["PCT"])],
+                textposition="outside",
+            ))
+            fig_dia.update_layout(
+                height=320, showlegend=False,
+                margin=dict(l=10, r=10, t=45, b=10),
+                xaxis_title=None, yaxis_title="Ocorrências",
+                title=dict(text="Quando? — Dia da semana (vermelho = fim de semana)",
+                           font=dict(size=13)),
+                yaxis=dict(range=[0, _dia_agg["N"].max() * 1.25]),
+            )
+        figs["quando_dia_semana"] = fig_dia
+
+    # ── Quintiliano — Onde? (Tipo de local) ───────────────────────────────
+    _tlp_f: pd.DataFrame = d.get("tlp_f", pd.DataFrame())
+    if not _tlp_f.empty and "DESCR_TIPOLOCAL" in _tlp_f.columns:
+        _local_agg = (
+            _tlp_f.groupby("DESCR_TIPOLOCAL", as_index=False, observed=True)["N"].sum()
+            .dropna(subset=["DESCR_TIPOLOCAL"])
+        )
+        _total_loc_g = _local_agg["N"].sum() or 1
+        _local_sem_vp = _local_agg[_local_agg["DESCR_TIPOLOCAL"].str.strip().str.lower() != "via pública"]
+        _top_local = _local_sem_vp.sort_values("N", ascending=False).head(15)
+        _top_local_asc = _top_local.sort_values("N", ascending=True).copy()
+        _total_loc = _top_local["N"].sum() or 1
+        _top_local_asc["PCT"] = _top_local_asc["N"] / _total_loc * 100
+
+        fig_local = go.Figure(go.Bar(
+            x=_top_local_asc["N"],
+            y=_top_local_asc["DESCR_TIPOLOCAL"],
+            orientation="h",
+            marker=dict(color=_top_local_asc["N"].tolist(), colorscale="YlOrRd", showscale=False),
+            text=[f"{n:,.0f}  ({p:.1f}%)".replace(",", ".")
+                  for n, p in zip(_top_local_asc["N"], _top_local_asc["PCT"])],
+            textposition="outside",
+        ))
+        fig_local.update_layout(
+            height=450,
+            margin=dict(l=10, r=130, t=40, b=10),
+            xaxis_title="Subtraídos (celulares + veículos + objetos)",
+            yaxis_title=None,
+            title=dict(text="Onde? — Top 15 tipo de local (exceto Via Pública)", font=dict(size=13)),
+        )
+        figs["onde_tipo_local"] = fig_local
+
+        if "DESCR_PERIODO" in _tlp_f.columns:
+            _top15_nomes = _top_local["DESCR_TIPOLOCAL"].tolist()
+            _heat_df = (
+                _tlp_f[_tlp_f["DESCR_TIPOLOCAL"].isin(_top15_nomes)]
+                .groupby(["DESCR_TIPOLOCAL", "DESCR_PERIODO"], as_index=False, observed=True)["N"].sum()
+                .dropna(subset=["DESCR_TIPOLOCAL", "DESCR_PERIODO"])
+            )
+            if not _heat_df.empty:
+                _heat_pivot = _heat_df.pivot_table(
+                    index="DESCR_TIPOLOCAL", columns="DESCR_PERIODO", values="N", fill_value=0,
+                )
+                _col_ord_h = [c for c in ["De Madrugada", "Pela Manhã", "A Tarde", "A Noite", "Hora Incerta"]
+                              if c in _heat_pivot.columns]
+                if _col_ord_h:
+                    _heat_pivot = _heat_pivot[_col_ord_h]
+                _heat_pivot = _heat_pivot.loc[_heat_pivot.sum(axis=1).sort_values(ascending=False).index]
+                fig_heat = go.Figure(go.Heatmap(
+                    z=_heat_pivot.values,
+                    x=_heat_pivot.columns.tolist(),
+                    y=_heat_pivot.index.tolist(),
+                    colorscale="YlOrRd",
+                    text=[[f"{v:,.0f}".replace(",", ".") for v in row] for row in _heat_pivot.values],
+                    texttemplate="%{text}",
+                ))
+                fig_heat.update_layout(
+                    height=420,
+                    margin=dict(l=10, r=10, t=45, b=10),
+                    xaxis_title=None, yaxis_title=None,
+                    title=dict(text="Onde? — Local × Período do dia (subtraídos)", font=dict(size=13)),
+                )
+                figs["onde_local_periodo_heat"] = fig_heat
+
+    # ── Quintiliano — Como? (Conduta criminal) ────────────────────────────
+    _cond_f: pd.DataFrame = d.get("cond_f", pd.DataFrame())
+    if not _cond_f.empty and "DESCR_CONDUTA" in _cond_f.columns:
+        _cond_agg = _cond_f.groupby("DESCR_CONDUTA", as_index=False)["N"].sum()
+        _outros_mask_c = _cond_agg["DESCR_CONDUTA"].str.strip().str.upper() == "OUTROS"
+        _cond_sem_out = _cond_agg[~_outros_mask_c]
+        _top_cond = _cond_sem_out.sort_values("N", ascending=False).head(15)
+        _top_cond_asc = _top_cond.sort_values("N", ascending=True).copy()
+        _total_cond = _top_cond["N"].sum() or 1
+        _top_cond_asc["PCT"] = _top_cond_asc["N"] / _total_cond * 100
+
+        fig_cond = go.Figure(go.Bar(
+            x=_top_cond_asc["N"],
+            y=_top_cond_asc["DESCR_CONDUTA"],
+            orientation="h",
+            marker=dict(color=_top_cond_asc["N"].tolist(), colorscale="Purples", showscale=False),
+            text=[f"{n:,.0f}  ({p:.1f}%)".replace(",", ".")
+                  for n, p in zip(_top_cond_asc["N"], _top_cond_asc["PCT"])],
+            textposition="outside",
+        ))
+        fig_cond.update_layout(
+            height=450,
+            margin=dict(l=10, r=130, t=40, b=10),
+            xaxis_title="Ocorrências", yaxis_title=None,
+            title=dict(text="Como? — Top 15 conduta criminal (exceto 'Outros')", font=dict(size=13)),
+        )
+        figs["como_conduta"] = fig_cond
+
+        _f_obj2 = d.get("filtros")
+        _nats_sel = list(getattr(_f_obj2, "naturezas", [])) if _f_obj2 else []
+        if _nats_sel and len(_nats_sel) <= 8 and "NATUREZA_APURADA" in _cond_f.columns:
+            _top15_c = _top_cond["DESCR_CONDUTA"].tolist()
+            _cn_df = (
+                _cond_f[_cond_f["DESCR_CONDUTA"].isin(_top15_c)]
+                .groupby(["DESCR_CONDUTA", "NATUREZA_APURADA"], as_index=False, observed=True)["N"].sum()
+            )
+            if not _cn_df.empty:
+                _cn_pivot = _cn_df.pivot_table(
+                    index="DESCR_CONDUTA", columns="NATUREZA_APURADA", values="N", fill_value=0,
+                )
+                _cn_pivot = _cn_pivot.loc[_cn_pivot.sum(axis=1).sort_values(ascending=False).index]
+                fig_cn = go.Figure(go.Heatmap(
+                    z=_cn_pivot.values,
+                    x=_cn_pivot.columns.tolist(),
+                    y=_cn_pivot.index.tolist(),
+                    colorscale="Purples",
+                    text=[[f"{v:,.0f}".replace(",", ".") for v in row] for row in _cn_pivot.values],
+                    texttemplate="%{text}",
+                ))
+                fig_cn.update_layout(
+                    height=400,
+                    margin=dict(l=10, r=10, t=45, b=10),
+                    xaxis_title=None, yaxis_title=None,
+                    title=dict(text="Como? — Conduta × Natureza criminal", font=dict(size=13)),
+                )
+                figs["como_conduta_nat_heat"] = fig_cn
+
+    # ── Logradouro ranking ────────────────────────────────────────────────
+    _log_f: pd.DataFrame = d.get("log_f", pd.DataFrame())
+    if not _log_f.empty and {"LOGRADOURO", "BAIRRO", "N"}.issubset(_log_f.columns):
+        _rub_col = "RUBRICA" if "RUBRICA" in _log_f.columns else None
+        if _rub_col:
+            # Limita a legenda às 5 maiores rubricas; demais → "Outros"
+            _top5_rub = (
+                _log_f.groupby("RUBRICA")["N"].sum()
+                .nlargest(5).index.tolist()
+            )
+            _log_f = _log_f.copy()
+            _log_f["RUBRICA"] = _log_f["RUBRICA"].where(
+                _log_f["RUBRICA"].isin(_top5_rub), other="Outros"
+            )
+            _log_agg = _log_f.groupby(["LOGRADOURO", "BAIRRO", "RUBRICA"], as_index=False, observed=True)["N"].sum()
+        else:
+            _log_agg = _log_f.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()
+        _top_log = (
+            _log_agg.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()
+            .sort_values("N", ascending=False).head(20)
+        )
+        _top_log["__label__"] = _top_log["LOGRADOURO"].str.title() + " · " + _top_log["BAIRRO"]
+        _order_log = _top_log["__label__"].tolist()[::-1]
+        if _rub_col:
+            _top_log_agg = _log_agg[_log_agg["LOGRADOURO"].isin(_top_log["LOGRADOURO"])].copy()
+            _top_log_agg["__label__"] = _top_log_agg["LOGRADOURO"].str.title() + " · " + _top_log_agg["BAIRRO"]
+            _top_log_agg["__label__"] = pd.Categorical(_top_log_agg["__label__"], categories=_order_log, ordered=True)
+            fig_log = px.bar(
+                _top_log_agg.sort_values(["__label__", "RUBRICA"]),
+                x="N", y="__label__",
+                color="RUBRICA",
+                orientation="h",
+                barmode="stack",
+                color_discrete_sequence=_PALETTE,
+                labels={"__label__": "Logradouro · Bairro", "N": "Subtraídos", "RUBRICA": "Rubrica"},
+            )
+        else:
+            _top_log["__label__"] = pd.Categorical(_top_log["__label__"], categories=_order_log, ordered=True)
+            fig_log = px.bar(
+                _top_log.sort_values("__label__"),
+                x="N", y="__label__",
+                orientation="h",
+                color_discrete_sequence=_PALETTE,
+                labels={"__label__": "Logradouro · Bairro", "N": "Subtraídos"},
+            )
+        fig_log.update_layout(
+            height=600,
+            yaxis=dict(autorange="reversed"),
+            margin=dict(l=10, r=10, t=40, b=10),
+            xaxis_title="Subtraídos (celulares + veículos + objetos)", yaxis_title=None,
+            legend=dict(orientation="h", y=-0.12, x=0),
+            title=dict(text="Ranking de Logradouros — Top 20", font=dict(size=13)),
+        )
+        figs["logradouro_ranking"] = fig_log
 
     return figs
 
@@ -1668,17 +2170,38 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
 
     # Figuras gerais na ordem desejada
     fig_config = [
-        ("serie_total",      "Tendência Mensal — Total Geral"),
-        ("evolucao_mensal",  "Evolução Mensal — Top 5 Naturezas"),
-        ("evol_anual",       "Comparativo Anual por Natureza"),
-        ("top_naturezas",    "Ranking de Naturezas Criminais"),
-        ("yoy",              "Comparação com o Mesmo Período do Ano Anterior"),
-        ("ranking_dp",       "Ranking por Delegacia (DP) — Top 15"),
-        ("mapa_calor",       "Mapa de Calor (Hotspot) — Densidade de Ocorrências"),
-        ("matriz",           "Distribuição por Dia da Semana × Faixa Horária"),
-        ("matriz_dia_mes",   "Distribuição por Dia do Mês × Faixa Horária"),
+        ("serie_overview",          "Tendência e Evolução Mensal por Natureza"),
+        ("evol_anual",              "Comparativo Anual por Natureza"),
+        ("top_naturezas",           "Ranking de Naturezas Criminais"),
+        ("yoy",                     "Comparação com o Mesmo Período do Ano Anterior"),
+        ("ranking_dp",              "Ranking por Delegacia (DP) — Top 15"),
+        ("mapa_calor",              "Mapa de Calor (Hotspot) — Densidade de Ocorrências"),
+        ("matriz",                  "Distribuição por Dia da Semana × Faixa Horária"),
+        ("matriz_dia_mes",          "Distribuição por Dia do Mês × Faixa Horária"),
+        ("quando_periodo",          "Quando? — Período do Dia"),
+        ("quando_dia_semana",       "Quando? — Dia da Semana"),
+        ("onde_tipo_local",         "Onde? — Tipo de Local (exceto Via Pública)"),
+        ("onde_local_periodo_heat", "Onde? — Local × Período do Dia"),
+        ("como_conduta",            "Como? — Conduta Criminal (exceto 'Outros')"),
+        ("como_conduta_nat_heat",   "Como? — Conduta × Natureza Criminal"),
+        ("logradouro_ranking",      "Ranking de Logradouros — Top 20"),
     ]
     for key, titulo in fig_config:
+        # Via Pública KPI section before tipo_local chart
+        if key == "onde_tipo_local" and d.get("total_subtraidos", 0) > 0:
+            n_vp = d.get("n_via_publica", 0)
+            total_sub = d.get("total_subtraidos", 1)
+            pct_vp = n_vp / total_sub * 100
+            outros_sub = total_sub - n_vp
+            sections.append(
+                '<section><h2>Onde? — Via Pública (destaque)</h2>'
+                '<div class="kpi-grid">'
+                + _kpi("Via Pública", f"{n_vp:,}".replace(",", "."), "subtraídos em Via Pública")
+                + _kpi("% do Total de Subtraídos", f"{pct_vp:.1f}%", "proporção em Via Pública")
+                + _kpi("Demais Locais", f"{outros_sub:,}".replace(",", "."), "subtraídos em outros locais")
+                + _kpi("Total Subtraídos", f"{total_sub:,}".replace(",", "."), "celulares + veículos + objetos")
+                + '</div></section>'
+            )
         if key in figs:
             sections.append(
                 f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>'
@@ -1731,20 +2254,6 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
             '<table><thead><tr><th>#</th><th>Natureza</th>'
             '<th>Ocorrências</th><th>% do Total</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></section>'
-        )
-
-    # Ranking DP como tabela
-    if not d["dp_rank"].empty:
-        dp_rows = "".join(
-            f'<tr><td>{i+1}</td><td>{r["DpGeoDes"]}</td>'
-            f'<td style="text-align:right">{int(r["N"]):,}</td></tr>'
-            for i, (_, r) in enumerate(d["dp_rank"].iterrows())
-        ).replace(",", ".")
-        sections.append(
-            '<section><h2>Tabela de Delegacias — Top 15</h2>'
-            '<table><thead><tr><th>#</th><th>Delegacia</th>'
-            '<th>Ocorrências</th></tr></thead>'
-            f'<tbody>{dp_rows}</tbody></table></section>'
         )
 
     # Insights
@@ -1811,14 +2320,20 @@ _GREY   = (150, 150, 150)
 
 # Dimensões (px) para exportar cada figura via kaleido.
 _FIG_DIMS: dict[str, tuple[int, int]] = {
-    "serie_total":     (1100, 360),
-    "evolucao_mensal": (1100, 400),
-    "evol_anual":      (1100, 400),
-    "top_naturezas":   (1100, 500),
-    "yoy":             (1100, 500),
-    "ranking_dp":      (1100, 460),
-    "mapa_calor":      (1100, 900),    # proporção quadrada — centraliza melhor na DP
-    "matriz":          (1000, 360),
+    "serie_overview":           (1400, 520),
+    "evol_anual":               (1100, 400),
+    "top_naturezas":            (1100, 500),
+    "yoy":                      (1100, 500),
+    "ranking_dp":               (1100, 460),
+    "mapa_calor":               (1100, 900),
+    "matriz":                   (1000, 360),
+    "quando_periodo":           (1100, 360),
+    "quando_dia_semana":        (1100, 360),
+    "onde_tipo_local":          (1100, 480),
+    "onde_local_periodo_heat":  (1100, 460),
+    "como_conduta":             (1100, 480),
+    "como_conduta_nat_heat":    (1100, 440),
+    "logradouro_ranking":       (1100, 620),
 }
 
 
@@ -2123,9 +2638,13 @@ def render_pdf(
     import plotly.io as pio
 
     _BASE_ORDER = [
-        "serie_total", "evolucao_mensal", "evol_anual",
+        "serie_overview", "evol_anual",
         "top_naturezas", "yoy", "ranking_dp",
         "mapa_calor", "matriz", "matriz_dia_mes",
+        "quando_periodo", "quando_dia_semana",
+        "onde_tipo_local", "onde_local_periodo_heat",
+        "como_conduta", "como_conduta_nat_heat",
+        "logradouro_ranking",
     ]
     # Adiciona figuras por indicador após as gerais
     _per_ind_keys = sorted(k for k in figs if "_nat_" in k)
@@ -2210,15 +2729,21 @@ def render_pdf(
 
     # Gráficos
     chart_titles = {
-        "serie_total":     "Tendencia Mensal - Total de Ocorrencias",
-        "evolucao_mensal": "Evolucao Mensal - Top 5 Naturezas",
-        "evol_anual":      "Comparativo Anual por Natureza",
-        "top_naturezas":   "Ranking - Top 20 Naturezas Criminais",
-        "yoy":             "Comparacao com o Mesmo Periodo do Ano Anterior",
-        "ranking_dp":      "Ranking por Delegacia (DP) - Top 15",
-        "mapa_calor":      "Mapa de Calor (Hotspot) - Densidade de Ocorrencias",
-        "matriz":          "Distribuicao por Dia da Semana x Faixa Horaria",
-        "matriz_dia_mes":  "Distribuicao por Dia do Mes x Faixa Horaria",
+        "serie_overview":           "Tendencia e Evolucao Mensal por Natureza",
+        "evol_anual":               "Comparativo Anual por Natureza",
+        "top_naturezas":            "Ranking - Top 20 Naturezas Criminais",
+        "yoy":                      "Comparacao com o Mesmo Periodo do Ano Anterior",
+        "ranking_dp":               "Ranking por Delegacia (DP) - Top 15",
+        "mapa_calor":               "Mapa de Calor (Hotspot) - Densidade de Ocorrencias",
+        "matriz":                   "Distribuicao por Dia da Semana x Faixa Horaria",
+        "matriz_dia_mes":           "Distribuicao por Dia do Mes x Faixa Horaria",
+        "quando_periodo":           "Quando? - Periodo do Dia",
+        "quando_dia_semana":        "Quando? - Dia da Semana",
+        "onde_tipo_local":          "Onde? - Tipo de Local (exceto Via Publica)",
+        "onde_local_periodo_heat":  "Onde? - Local x Periodo do Dia",
+        "como_conduta":             "Como? - Conduta Criminal (exceto Outros)",
+        "como_conduta_nat_heat":    "Como? - Conduta x Natureza Criminal",
+        "logradouro_ranking":       "Ranking de Logradouros - Top 20",
     }
     # Títulos dinâmicos para figuras por indicador
     for key in _per_ind_keys:
@@ -2274,23 +2799,6 @@ def render_pdf(
                 f"{r['N'] / d['total_periodo'] * 100:.1f}%",
             ]
             for i, (_, r) in enumerate(d["nat_counts"].head(20).iterrows())
-        ]
-        _pdf_table(pdf, headers, col_widths, rows)
-
-    # Tabela ranking DP
-    if not d["dp_rank"].empty:
-        if pdf.get_y() > 200:
-            pdf.add_page()
-        _pdf_section_title(pdf, "Ranking por Delegacia (DP) - Top 15")
-        headers = ["#", "Delegacia", "Ocorrencias"]
-        col_widths = [10.0, 140.0, 30.0]
-        rows = [
-            [
-                str(i + 1),
-                _safe_pdf_text(str(r["DpGeoDes"]))[:55],
-                f"{int(r['N']):,}".replace(",", "."),
-            ]
-            for i, (_, r) in enumerate(d["dp_rank"].iterrows())
         ]
         _pdf_table(pdf, headers, col_widths, rows)
 

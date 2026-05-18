@@ -367,38 +367,124 @@ with c2:
 
 
 # =========================================================================
-# 2) Decomposição STL (soma dos top 5) — 2 casas decimais
+# 2) Decomposição STL — série estendida até data_fim (automático)
 # =========================================================================
 st.divider()
 st.subheader("Decomposição STL (tendência + sazonalidade + resíduo)")
-if 'ts' not in locals() or ts.empty:
+
+# Estratégia: usa data_fim como âncora e pega TODA a série disponível até
+# essa data (sem corte de data_ini). Assim o STL sempre tem o máximo de
+# observações possível, independente do filtro de período da sidebar.
+# O período selecionado pelo usuário é realçado no gráfico.
+STL_PERIOD = 12      # sazonalidade mensal
+STL_MIN_OBS = STL_PERIOD * 2   # mínimo absoluto = 24 meses
+
+# Monta série STL: natureza filtrada, sem corte de data inicial, até data_fim
+_stl_serie = serie.loc[f.mask_natureza(serie)].copy()
+if "DATA" not in _stl_serie.columns:
+    if {"ANO", "MES"}.issubset(_stl_serie.columns):
+        _stl_serie["DATA"] = pd.to_datetime(
+            _stl_serie["ANO"].astype("Int64").astype("string") + "-"
+            + _stl_serie["MES"].astype("Int64").astype("string").str.zfill(2) + "-01",
+            errors="coerce",
+        )
+
+_stl_serie = _stl_serie[_stl_serie["DATA"] <= pd.Timestamp(f.data_fim)]
+
+if top5:
+    _stl_top = _stl_serie[_stl_serie["NATUREZA_APURADA"].isin(top5)]
+else:
+    _stl_top = _stl_serie
+
+ts_stl: pd.Series = (
+    _stl_top.groupby("DATA")["N"].sum().sort_index().rename("ocorrencias")
+)
+ts_stl.index.name = "DATA"
+
+n_meses_stl = len(ts_stl)
+
+if ts_stl.empty:
     st.info("Sem série para decompor.")
-elif len(ts) >= 24:
+elif n_meses_stl < STL_MIN_OBS:
+    st.info(
+        f"A série disponível até **{f.data_fim.strftime('%d/%m/%Y')}** tem "
+        f"**{n_meses_stl} mês(es)** — são necessários pelo menos "
+        f"**{STL_MIN_OBS} meses** para decomposição STL (período=12). "
+        f"Adicione mais dados históricos para habilitar esta análise."
+    )
+else:
     try:
-        decomp = stats.stl_decompose(ts, period=12, robust=True)
+        decomp = stats.stl_decompose(ts_stl, period=STL_PERIOD, robust=True)
         decomp = decomp.round(2)
+
+        # Janela selecionada pelo usuário (para realce)
+        _ini_ts = pd.Timestamp(f.data_ini)
+        _fim_ts = pd.Timestamp(f.data_fim)
+        _stl_inicio = ts_stl.index.min()
+
         fig2 = go.Figure()
-        for col, color in [("observed", "#1f4e79"), ("trend", "#c8102e"),
-                           ("seasonal", "#2ca02c"), ("resid", "#7f7f7f")]:
-            fig2.add_scatter(
-                x=decomp.index, y=decomp[col], name=col, mode="lines",
-                line=dict(color=color),
-                hovertemplate="%{x|%b/%Y}<br>" + col + ": %{y:.2f}<extra></extra>",
+
+        # Faixa de realce do período selecionado pelo usuário
+        if _ini_ts > _stl_inicio:
+            fig2.add_vrect(
+                x0=_ini_ts, x1=_fim_ts,
+                fillcolor="rgba(200, 16, 46, 0.08)",
+                line_width=0,
+                annotation_text="Período selecionado",
+                annotation_position="top left",
+                annotation_font_size=11,
             )
+
+        for col, color, dash in [
+            ("observed", "#1f4e79", "solid"),
+            ("trend",    "#c8102e", "solid"),
+            ("seasonal", "#2ca02c", "dot"),
+            ("resid",    "#7f7f7f", "dash"),
+        ]:
+            fig2.add_scatter(
+                x=decomp.index, y=decomp[col],
+                name={"observed": "Observado", "trend": "Tendência",
+                      "seasonal": "Sazonalidade", "resid": "Resíduo"}[col],
+                mode="lines",
+                line=dict(color=color, dash=dash, width=2 if col != "resid" else 1),
+                hovertemplate="%{x|%b/%Y}<br>%{fullData.name}: %{y:.2f}<extra></extra>",
+            )
+
         fig2.update_layout(
-            height=420, margin=dict(l=10, r=10, t=10, b=10),
+            height=440,
+            margin=dict(l=10, r=10, t=45, b=10),
             yaxis=dict(tickformat=".2f"),
+            legend=dict(orientation="h", y=-0.15, x=0),
+            title=dict(
+                text=(
+                    f"STL · {n_meses_stl} meses de dados "
+                    f"({ts_stl.index.min().strftime('%b/%Y')} → "
+                    f"{ts_stl.index.max().strftime('%b/%Y')})"
+                ),
+                font=dict(size=13),
+            ),
         )
         st.plotly_chart(fig2, use_container_width=True)
+
+        if _ini_ts > _stl_inicio:
+            st.caption(
+                f"ℹ️ O STL usa **{n_meses_stl} meses** de histórico "
+                f"({ts_stl.index.min().strftime('%b/%Y')} → "
+                f"{ts_stl.index.max().strftime('%b/%Y')}) com "
+                f"**{f.data_fim.strftime('%d/%m/%Y')} como data final**. "
+                f"A faixa sombreada indica o período selecionado na sidebar "
+                f"({f.data_ini.strftime('%d/%m/%Y')} → {f.data_fim.strftime('%d/%m/%Y')})."
+            )
+
     except Exception as e:
         st.warning(f"STL falhou: {e}")
-else:
-    st.info("Pelo menos 24 meses são necessários para decomposição STL (período=12).")
 
 
 # =========================================================================
 # 3) Previsão (SARIMA ou Prophet)
 # =========================================================================
+# Mesma lógica do STL: usa toda a série disponível até data_fim como base.
+# ts_stl já foi construída acima com esse critério — reaproveitamos.
 st.divider()
 st.subheader("Previsão")
 _metodos = (["Prophet", "SARIMA"] if stats.prophet_available() else ["SARIMA"])
@@ -409,28 +495,97 @@ run = c3.button("Gerar previsão", use_container_width=True)
 if "Prophet" not in _metodos:
     st.caption("_Prophet indisponível em produção (economia de memória). SARIMA oferece precisão comparável pra série mensal._")
 
-if run and 'ts' in locals() and len(ts) >= 24:
-    try:
-        if metodo == "Prophet":
-            fc = stats.forecast_prophet(ts, horizon=horizon)
-        else:
-            fc = stats.forecast_arima(ts, horizon=horizon)
-        fig3 = go.Figure()
-        fig3.add_scatter(x=ts.index, y=ts.values, name="Observado", line=dict(color="#1f4e79"))
-        fig3.add_scatter(x=fc.index, y=fc["yhat"], name="Previsão", line=dict(color="#c8102e"))
-        fig3.add_scatter(x=fc.index, y=fc["yhat_upper"], name="IC 95% superior",
-                         line=dict(dash="dot", color="#c8102e"))
-        fig3.add_scatter(x=fc.index, y=fc["yhat_lower"], name="IC 95% inferior",
-                         line=dict(dash="dot", color="#c8102e"))
-        fig3.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10))
-        st.plotly_chart(fig3, use_container_width=True)
+n_meses_fc = len(ts_stl) if "ts_stl" in dir() else 0
 
-        download_buttons(fc.reset_index(), basename=f"previsao_{metodo.lower()}",
-                         meta={"metodo": metodo, "horizonte": horizon})
-    except Exception as e:
-        st.error(f"Previsão falhou: {e}")
-elif run:
-    st.info("Série muito curta para previsão (< 24 meses).")
+if run:
+    if n_meses_fc < STL_MIN_OBS:
+        st.info(
+            f"A série disponível até **{f.data_fim.strftime('%d/%m/%Y')}** tem "
+            f"**{n_meses_fc} mês(es)** — são necessários pelo menos "
+            f"**{STL_MIN_OBS} meses** para previsão. "
+            f"Adicione mais dados históricos para habilitar esta análise."
+        )
+    else:
+        try:
+            if metodo == "Prophet":
+                fc = stats.forecast_prophet(ts_stl, horizon=horizon)
+            else:
+                fc = stats.forecast_arima(ts_stl, horizon=horizon)
+
+            fig3 = go.Figure()
+
+            # Histórico completo (mesma base do STL)
+            fig3.add_scatter(
+                x=ts_stl.index, y=ts_stl.values,
+                name="Histórico", mode="lines",
+                line=dict(color="#1f4e79", width=2),
+                hovertemplate="%{x|%b/%Y}<br>Observado: %{y:,.0f}<extra></extra>",
+            )
+
+            # Faixa de realce do período selecionado pelo usuário
+            _ini_fc = pd.Timestamp(f.data_ini)
+            _inicio_fc = ts_stl.index.min()
+            if _ini_fc > _inicio_fc:
+                fig3.add_vrect(
+                    x0=_ini_fc, x1=pd.Timestamp(f.data_fim),
+                    fillcolor="rgba(200, 16, 46, 0.08)",
+                    line_width=0,
+                    annotation_text="Período selecionado",
+                    annotation_position="top left",
+                    annotation_font_size=11,
+                )
+
+            # IC 95% como banda preenchida
+            fig3.add_scatter(
+                x=list(fc.index) + list(fc.index[::-1]),
+                y=list(fc["yhat_upper"]) + list(fc["yhat_lower"][::-1]),
+                fill="toself",
+                fillcolor="rgba(200, 16, 46, 0.12)",
+                line=dict(color="rgba(0,0,0,0)"),
+                name="IC 95%",
+                hoverinfo="skip",
+            )
+            fig3.add_scatter(
+                x=fc.index, y=fc["yhat"],
+                name="Previsão", mode="lines",
+                line=dict(color="#c8102e", width=2.5),
+                hovertemplate="%{x|%b/%Y}<br>Previsão: %{y:,.0f}<extra></extra>",
+            )
+
+            fig3.update_layout(
+                height=440,
+                margin=dict(l=10, r=10, t=45, b=10),
+                legend=dict(orientation="h", y=-0.15, x=0),
+                title=dict(
+                    text=(
+                        f"{metodo} · base: {n_meses_fc} meses "
+                        f"({ts_stl.index.min().strftime('%b/%Y')} → "
+                        f"{ts_stl.index.max().strftime('%b/%Y')}) · "
+                        f"horizonte: {horizon} meses"
+                    ),
+                    font=dict(size=13),
+                ),
+                yaxis_title="Ocorrências",
+                xaxis_title=None,
+            )
+            st.plotly_chart(fig3, use_container_width=True)
+            st.caption(
+                f"ℹ️ A previsão parte de **{f.data_fim.strftime('%b/%Y')}** (data final selecionada) "
+                f"usando **{n_meses_fc} meses** de histórico como base de treinamento."
+            )
+
+            download_buttons(
+                fc.reset_index(),
+                basename=f"previsao_{metodo.lower()}",
+                meta={
+                    "metodo": metodo,
+                    "horizonte": horizon,
+                    "base_inicio": ts_stl.index.min().strftime("%Y-%m"),
+                    "base_fim": ts_stl.index.max().strftime("%Y-%m"),
+                },
+            )
+        except Exception as e:
+            st.error(f"Previsão falhou: {e}")
 
 
 # =========================================================================

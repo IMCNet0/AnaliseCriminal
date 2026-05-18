@@ -281,15 +281,33 @@ if SS_HTML in st.session_state:
         k4.metric("Escopo", _fz.dp_des or "SP-Capital")
 
         fig_labels = {
-            "serie_total":     "Tendência Mensal — Total Geral",
-            "evolucao_mensal": "Evolução Mensal — Top 5 Naturezas",
-            "evol_anual":      "Comparativo Anual por Natureza",
-            "top_naturezas":   "Ranking de Naturezas Criminais",
-            "yoy":             "Comparação Interanual (YoY)",
-            "ranking_dp":      "Ranking por Delegacia (DP)",
-            "mapa_calor":      "Mapa de Calor (Hotspot) — Densidade de Ocorrências",
-            "matriz":          "Distribuição Dia × Faixa Horária",
+            "serie_overview":          "Tendência e Evolução Mensal por Natureza",
+            "evol_anual":              "Comparativo Anual por Natureza",
+            "top_naturezas":           "Ranking de Naturezas Criminais",
+            "yoy":                     "Comparação Interanual (YoY)",
+            "ranking_dp":              "Ranking por Delegacia (DP)",
+            "mapa_calor":              "Mapa de Calor (Hotspot) — Densidade de Ocorrências",
+            "matriz":                  "Distribuição Dia × Faixa Horária",
+            "matriz_dia_mes":          "Distribuição Dia do Mês × Faixa Horária",
+            "quando_periodo":          "Quando? — Período do Dia",
+            "quando_dia_semana":       "Quando? — Dia da Semana",
+            "onde_tipo_local":         "Onde? — Tipo de Local (exceto Via Pública)",
+            "onde_local_periodo_heat": "Onde? — Local × Período do Dia",
+            "como_conduta":            "Como? — Conduta Criminal",
+            "como_conduta_nat_heat":   "Como? — Conduta × Natureza Criminal",
+            "logradouro_ranking":      "Ranking de Logradouros — Top 20",
         }
+
+        # Via Pública KPI section
+        if d.get("total_subtraidos", 0) > 0:
+            st.markdown("##### Onde? — Via Pública (destaque)")
+            _vp1, _vp2, _vp3 = st.columns(3)
+            _n_vp = d.get("n_via_publica", 0)
+            _t_sub = d.get("total_subtraidos", 1)
+            _vp1.metric("Via Pública", f"{_n_vp:,}".replace(",", "."), help="Subtraídos em Via Pública")
+            _vp2.metric("% do Total de Subtraídos", f"{_n_vp / _t_sub * 100:.1f}%")
+            _vp3.metric("Demais Locais", f"{int(_t_sub - _n_vp):,}".replace(",", "."))
+
         for key, label in fig_labels.items():
             if key in figs:
                 st.markdown(f"##### {label}")
@@ -302,14 +320,6 @@ if SS_HTML in st.session_state:
             tbl["% do Total"] = (tbl["Ocorrências"] / d["total_periodo"] * 100).round(1)
             tbl.index = range(1, len(tbl) + 1)
             st.dataframe(tbl, use_container_width=True)
-
-        if not d["dp_rank"].empty:
-            st.markdown("##### Tabela — Top 15 Delegacias")
-            _des_col = "DpGeoDes" if "DpGeoDes" in d["dp_rank"].columns else d["dp_rank"].columns[0]
-            dp_tbl = d["dp_rank"][[_des_col, "N"]].copy()
-            dp_tbl.columns = ["Delegacia", "Ocorrências"]
-            dp_tbl.index = range(1, len(dp_tbl) + 1)
-            st.dataframe(dp_tbl, use_container_width=True)
 
         st.markdown("##### Insights Analíticos")
         st.markdown(insights)

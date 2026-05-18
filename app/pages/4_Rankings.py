@@ -208,3 +208,130 @@ download_buttons(
         "naturezas": ", ".join(f.naturezas) if f.naturezas else "todas",
     },
 )
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# Ranking de Logradouros (ruas) — fonte: subtraídos (celulares/veículos/objetos)
+# ---------------------------------------------------------------------------
+st.subheader("Ranking de Logradouros")
+st.caption(
+    "Top logradouros por volume de subtraídos (celulares, veículos e objetos). "
+    "Única fonte pública SSP-SP com nível de rua preenchido."
+)
+
+df_log = data.logradouro_ranking()
+
+if df_log.empty:
+    st.warning(
+        "Dados de logradouros não disponíveis. "
+        "Rode `python pipeline/run_all.py`."
+    )
+else:
+    # Filtro de data
+    mask_log = f.mask_date(df_log)
+    df_log_f = df_log.loc[mask_log].copy()
+
+    if f.dp_cod:
+        st.info(
+            "ℹ️ O ranking de logradouros cobre **toda SP-Capital** — "
+            "o dado público de subtraídos não possui granularidade de DP "
+            "nesta dimensão. Use o filtro de **Bairro** abaixo para restringir.",
+            icon="ℹ️",
+        )
+
+    col_fc1, col_fc2, col_fc3 = st.columns(3)
+
+    # Filtro de fonte (Celulares / Veículos / Objetos)
+    fontes_disp = sorted(df_log_f["FONTE"].dropna().unique().tolist())
+    sel_fontes = col_fc1.multiselect(
+        "Fonte", fontes_disp, default=fontes_disp,
+        key="log_fontes",
+    )
+    if sel_fontes:
+        df_log_f = df_log_f[df_log_f["FONTE"].isin(sel_fontes)]
+
+    # Filtro de bairro (text input — busca parcial)
+    bairro_q = col_fc2.text_input(
+        "Filtrar por bairro (parcial)", value="", key="log_bairro",
+    )
+    if bairro_q.strip():
+        df_log_f = df_log_f[
+            df_log_f["BAIRRO"].str.contains(bairro_q.strip().upper(), case=False, na=False)
+        ]
+
+    top_n_log = col_fc3.slider("Top N logradouros", 5, 50, 20, key="log_topn")
+
+    if df_log_f.empty:
+        st.info("Sem dados para o filtro selecionado.")
+    else:
+        # Agrega por logradouro + bairro (RUBRICA como cor)
+        log_agg = (
+            df_log_f.groupby(["LOGRADOURO", "BAIRRO", "RUBRICA"],
+                              as_index=False, observed=True)["N"].sum()
+        )
+        top_log_totais = (
+            log_agg.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()
+            .sort_values("N", ascending=False).head(top_n_log)
+        )
+        top_log_totais["__label__"] = (
+            top_log_totais["LOGRADOURO"].str.title()
+            + " · "
+            + top_log_totais["BAIRRO"]
+        )
+        top_log_agg = log_agg[
+            log_agg["LOGRADOURO"].isin(top_log_totais["LOGRADOURO"])
+        ].copy()
+        top_log_agg["__label__"] = (
+            top_log_agg["LOGRADOURO"].str.title()
+            + " · "
+            + top_log_agg["BAIRRO"]
+        )
+
+        # Ordem: maior total no topo (autorange reversed)
+        order_log = top_log_totais["__label__"].tolist()[::-1]
+        top_log_agg["__label__"] = pd.Categorical(
+            top_log_agg["__label__"], categories=order_log, ordered=True,
+        )
+
+        fig_log = px.bar(
+            top_log_agg.sort_values(["__label__", "RUBRICA"]),
+            x="N", y="__label__",
+            color="RUBRICA",
+            orientation="h",
+            barmode="stack",
+            color_discrete_sequence=px.colors.qualitative.Set2,
+            labels={
+                "__label__": "Logradouro · Bairro",
+                "N": "Subtraídos",
+                "RUBRICA": "Rubrica",
+            },
+        )
+        fig_log.update_layout(
+            height=max(380, 26 * top_n_log + 80),
+            yaxis=dict(autorange="reversed"),
+            margin=dict(l=10, r=10, t=10, b=10),
+            xaxis_title="Subtraídos (celulares + veículos + objetos)",
+            yaxis_title=None,
+            legend=dict(orientation="h", y=-0.15, x=0),
+        )
+        st.plotly_chart(fig_log, use_container_width=True)
+
+        # Tabela detalhada
+        with st.expander("Tabela detalhada"):
+            tbl_log = (
+                top_log_agg[["__label__", "RUBRICA", "N"]]
+                .sort_values(["__label__", "N"], ascending=[True, False])
+                .rename(columns={"__label__": "Logradouro · Bairro", "RUBRICA": "Rubrica"})
+            )
+            st.dataframe(tbl_log, use_container_width=True)
+
+        download_buttons(
+            top_log_totais[["LOGRADOURO", "BAIRRO", "N"]],
+            basename="ranking_logradouros",
+            meta={
+                "data_inicio": str(f.data_ini), "data_fim": str(f.data_fim),
+                "fontes": ", ".join(sel_fontes),
+                "bairro_filtro": bairro_q or "todos",
+            },
+        )
