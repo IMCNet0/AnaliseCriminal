@@ -28,7 +28,7 @@ header(
 )
 
 ROOT      = Path(__file__).resolve().parents[2]
-PROD_PATH = ROOT / "data" / "processed" / "produtividade"
+PROD_PATH = ROOT / "data" / "aggregates" / "produtividade"
 
 # Indicadores: rótulo → arquivo parquet
 _INDICADORES: dict[str, str] = {
