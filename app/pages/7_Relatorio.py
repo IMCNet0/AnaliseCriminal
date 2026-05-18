@@ -281,20 +281,25 @@ if SS_HTML in st.session_state:
         k4.metric("Escopo", _fz.dp_des or "SP-Capital")
 
         fig_labels = {
+            # Cap 1 — Resumo
+            "mapa_calor":              "Mapa de Calor (Hotspot) — Densidade de Ocorrências",
+            # Cap 2 — Séries Temporais
             "serie_overview":          "Tendência e Evolução Mensal por Natureza",
             "evol_anual":              "Comparativo Anual por Natureza",
             "top_naturezas":           "Ranking de Naturezas Criminais",
             "yoy":                     "Comparação Interanual (YoY)",
-            "ranking_dp":              "Ranking por Delegacia (DP)",
-            "mapa_calor":              "Mapa de Calor (Hotspot) — Densidade de Ocorrências",
-            "matriz":                  "Distribuição Dia × Faixa Horária",
-            "matriz_dia_mes":          "Distribuição Dia do Mês × Faixa Horária",
+            # Cap 3 — Matrizes
+            "matriz":                  "Dia da Semana × Faixa Horária — Geral",
+            "matriz_dia_mes":          "Dia do Mês × Faixa Horária — Geral",
+            # Cap 4 — Epitâmetro
             "quando_periodo":          "Quando? — Período do Dia",
             "quando_dia_semana":       "Quando? — Dia da Semana",
             "onde_tipo_local":         "Onde? — Tipo de Local (exceto Via Pública)",
             "onde_local_periodo_heat": "Onde? — Local × Período do Dia",
             "como_conduta":            "Como? — Conduta Criminal",
             "como_conduta_nat_heat":   "Como? — Conduta × Natureza Criminal",
+            # Cap 5 — Rankings
+            "ranking_dp":              "Ranking por Delegacia (DP)",
             "logradouro_ranking":      "Ranking de Logradouros — Top 20",
         }
 

@@ -2114,8 +2114,44 @@ footer {
     text-align: center; padding: 24px; font-size: 11px; color: #999;
     border-top: 1px solid #DDD; margin-top: 16px;
 }
+.chapter-header {
+    background: linear-gradient(135deg, #0C2B4E 0%, #1565C0 70%, #1976D2 100%);
+    color: white;
+    padding: 13px 24px 11px 18px;
+    border-radius: 8px 8px 0 0;
+    margin: 40px 0 0;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    border-left: 5px solid #FFC107;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+.chapter-num {
+    font-size: 10px;
+    opacity: .6;
+    font-weight: 400;
+    letter-spacing: 1px;
+    white-space: nowrap;
+    background: rgba(255,255,255,.12);
+    padding: 2px 7px;
+    border-radius: 4px;
+}
+.chapter-header + section { border-radius: 0 0 8px 8px; margin-top: 0; }
+.chapter-header:first-child { margin-top: 0; }
+section h3 {
+    font-size: 13px; font-weight: 600; color: #1565C0;
+    margin: 18px 0 10px; border-bottom: 1px solid #E3F2FD; padding-bottom: 6px;
+}
+section h4 {
+    font-size: 11px; font-weight: 600; color: #555;
+    margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .5px;
+}
 @media print {
     header { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .chapter-header { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     section { page-break-inside: avoid; }
 }
 @media (max-width: 768px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
@@ -2162,84 +2198,127 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
 
     sections: list[str] = []
 
-    # KPIs
+    def _chapter(num: str, title: str) -> str:
+        return (
+            f'<div class="chapter-header">'
+            f'<span class="chapter-num">{num}</span>{title}</div>'
+        )
+
+    _nat_slugs = sorted({k.split("_nat_")[1] for k in figs if "_nat_" in k})
+
+    # ── Capítulo 1 — Resumo Executivo ────────────────────────────────────────
+    sections.append(_chapter("CAP. 1", "Resumo Executivo"))
     sections.append(
         f'<section><h2>Indicadores Principais</h2>'
         f'<div class="kpi-grid">{kpis_html}</div></section>'
     )
+    if "mapa_calor" in figs:
+        sections.append(
+            f'<section><h2>Mapa de Calor — Densidade de Ocorrências</h2>'
+            f'{_fig_html(figs["mapa_calor"])}</section>'
+        )
 
-    # Figuras gerais na ordem desejada
-    fig_config = [
-        ("serie_overview",          "Tendência e Evolução Mensal por Natureza"),
-        ("evol_anual",              "Comparativo Anual por Natureza"),
-        ("top_naturezas",           "Ranking de Naturezas Criminais"),
-        ("yoy",                     "Comparação com o Mesmo Período do Ano Anterior"),
-        ("ranking_dp",              "Ranking por Delegacia (DP) — Top 15"),
-        ("mapa_calor",              "Mapa de Calor (Hotspot) — Densidade de Ocorrências"),
-        ("matriz",                  "Distribuição por Dia da Semana × Faixa Horária"),
-        ("matriz_dia_mes",          "Distribuição por Dia do Mês × Faixa Horária"),
-        ("quando_periodo",          "Quando? — Período do Dia"),
-        ("quando_dia_semana",       "Quando? — Dia da Semana"),
-        ("onde_tipo_local",         "Onde? — Tipo de Local (exceto Via Pública)"),
-        ("onde_local_periodo_heat", "Onde? — Local × Período do Dia"),
-        ("como_conduta",            "Como? — Conduta Criminal (exceto 'Outros')"),
-        ("como_conduta_nat_heat",   "Como? — Conduta × Natureza Criminal"),
-        ("logradouro_ranking",      "Ranking de Logradouros — Top 20"),
-    ]
-    for key, titulo in fig_config:
-        # Via Pública KPI section before tipo_local chart
-        if key == "onde_tipo_local" and d.get("total_subtraidos", 0) > 0:
-            n_vp = d.get("n_via_publica", 0)
-            total_sub = d.get("total_subtraidos", 1)
-            pct_vp = n_vp / total_sub * 100
-            outros_sub = total_sub - n_vp
-            sections.append(
-                '<section><h2>Onde? — Via Pública (destaque)</h2>'
-                '<div class="kpi-grid">'
-                + _kpi("Via Pública", f"{n_vp:,}".replace(",", "."), "subtraídos em Via Pública")
-                + _kpi("% do Total de Subtraídos", f"{pct_vp:.1f}%", "proporção em Via Pública")
-                + _kpi("Demais Locais", f"{outros_sub:,}".replace(",", "."), "subtraídos em outros locais")
-                + _kpi("Total Subtraídos", f"{total_sub:,}".replace(",", "."), "celulares + veículos + objetos")
-                + '</div></section>'
-            )
+    # ── Capítulo 2 — Séries Temporais ────────────────────────────────────────
+    sections.append(_chapter("CAP. 2", "Séries Temporais"))
+    for key, titulo in [
+        ("serie_overview", "Tendência e Evolução Mensal por Natureza"),
+        ("evol_anual",     "Comparativo Anual por Natureza"),
+        ("top_naturezas",  "Ranking de Naturezas Criminais"),
+        ("yoy",            "Comparação com o Mesmo Período do Ano Anterior"),
+    ]:
         if key in figs:
-            sections.append(
-                f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>'
-            )
+            sections.append(f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>')
 
-    # Figuras por indicador — agrupadas por natureza
-    per_ind_nats = sorted({
-        k.split("_nat_")[0]  # extrai prefixo (calor, hora_dia, hora_dm)
-        for k in figs if "_nat_" in k
-    })
-    nat_slugs = sorted({k.split("_nat_")[1] for k in figs if "_nat_" in k})
-    if nat_slugs:
-        sections.append('<section><h2>Análise por Indicador</h2></section>')
-        for slug in nat_slugs:
-            # Título da seção do indicador: lê do título da primeira figura encontrada
-            nat_titulo = ""
-            for prefix in ("calor", "hora_dia", "hora_dm"):
-                key = f"{prefix}_nat_{slug}"
-                if key in figs:
-                    raw_title = figs[key].layout.title.text or ""
-                    nat_titulo = raw_title.split("—")[-1].strip() if "—" in raw_title else raw_title
-                    break
-            if nat_titulo:
-                sections.append(f'<section><h3>{nat_titulo}</h3>')
-            else:
-                sections.append(f'<section>')
+    # ── Capítulo 3 — Matrizes Temporais ──────────────────────────────────────
+    _hd_keys = sorted(k for k in figs if k.startswith("hora_dia_nat_"))
+    _dm_keys = sorted(k for k in figs if k.startswith("hora_dm_nat_"))
+    sections.append(_chapter("CAP. 3", "Matrizes Temporais"))
 
-            for prefix, label in [
-                ("calor",    "Mapa de Calor"),
-                ("hora_dia", "Dia da Semana × Faixa Horária"),
-                ("hora_dm",  "Dia do Mês × Faixa Horária"),
-            ]:
-                key = f"{prefix}_nat_{slug}"
-                if key in figs:
-                    sections.append(
-                        f'<h4>{label}</h4>{_fig_html(figs[key])}'
-                    )
-            sections.append('</section>')
+    # Matriz hora×dia geral
+    if "matriz" in figs:
+        sections.append(
+            f'<section><h2>Dia da Semana × Faixa Horária — Geral</h2>'
+            f'{_fig_html(figs["matriz"])}</section>'
+        )
+    # Matrizes hora×dia por indicador
+    if _hd_keys:
+        block = '<section><h2>Dia da Semana × Faixa Horária — por Indicador</h2>'
+        for k in _hd_keys:
+            nat_t = figs[k].layout.title.text or ""
+            nat_name = nat_t.split("—")[-1].strip() if "—" in nat_t else nat_t
+            block += f'<h3>{nat_name}</h3>{_fig_html(figs[k])}'
+        sections.append(block + '</section>')
+
+    # Matriz dia do mês geral
+    if "matriz_dia_mes" in figs:
+        sections.append(
+            f'<section><h2>Dia do Mês × Faixa Horária — Geral</h2>'
+            f'{_fig_html(figs["matriz_dia_mes"])}</section>'
+        )
+    # Matrizes dia do mês por indicador
+    if _dm_keys:
+        block = '<section><h2>Dia do Mês × Faixa Horária — por Indicador</h2>'
+        for k in _dm_keys:
+            nat_t = figs[k].layout.title.text or ""
+            nat_name = nat_t.split("—")[-1].strip() if "—" in nat_t else nat_t
+            block += f'<h3>{nat_name}</h3>{_fig_html(figs[k])}'
+        sections.append(block + '</section>')
+
+    # ── Capítulo 4 — Epitâmetro de Quintiliano ────────────────────────────────
+    sections.append(_chapter("CAP. 4", "Epitâmetro de Quintiliano — Quando · Onde · Como"))
+
+    for key, titulo in [
+        ("quando_periodo",   "Quando? — Período do Dia"),
+        ("quando_dia_semana","Quando? — Dia da Semana"),
+    ]:
+        if key in figs:
+            sections.append(f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>')
+
+    # Via Pública KPI
+    if d.get("total_subtraidos", 0) > 0:
+        n_vp = d.get("n_via_publica", 0)
+        total_sub = d.get("total_subtraidos", 1)
+        pct_vp = n_vp / total_sub * 100
+        outros_sub = total_sub - n_vp
+        sections.append(
+            '<section><h2>Onde? — Via Pública (destaque)</h2>'
+            '<div class="kpi-grid">'
+            + _kpi("Via Pública", f"{n_vp:,}".replace(",", "."), "subtraídos em Via Pública")
+            + _kpi("% do Total Subtraídos", f"{pct_vp:.1f}%", "proporção em Via Pública")
+            + _kpi("Demais Locais", f"{outros_sub:,}".replace(",", "."), "subtraídos em outros locais")
+            + _kpi("Total Subtraídos", f"{total_sub:,}".replace(",", "."), "celulares + veículos + objetos")
+            + '</div></section>'
+        )
+
+    for key, titulo in [
+        ("onde_tipo_local",          "Onde? — Tipo de Local (exceto Via Pública)"),
+        ("onde_local_periodo_heat",  "Onde? — Local × Período do Dia"),
+        ("como_conduta",             "Como? — Conduta Criminal (exceto 'Outros')"),
+        ("como_conduta_nat_heat",    "Como? — Conduta × Natureza Criminal"),
+    ]:
+        if key in figs:
+            sections.append(f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>')
+
+    # ── Capítulo 5 — Rankings Geográficos ────────────────────────────────────
+    sections.append(_chapter("CAP. 5", "Rankings Geográficos"))
+    for key, titulo in [
+        ("ranking_dp",         "Ranking por Delegacia (DP)"),
+        ("logradouro_ranking", "Ranking de Logradouros — Top 20"),
+    ]:
+        if key in figs:
+            sections.append(f'<section><h2>{titulo}</h2>{_fig_html(figs[key])}</section>')
+
+    # ── Capítulo 6 — Análise por Indicador (mapa de calor) ───────────────────
+    _calor_keys = sorted(k for k in figs if k.startswith("calor_nat_"))
+    if _calor_keys:
+        sections.append(_chapter("CAP. 6", "Análise por Indicador — Mapa de Calor"))
+        for k in _calor_keys:
+            nat_t = figs[k].layout.title.text or ""
+            nat_name = nat_t.split("—")[-1].strip() if "—" in nat_t else nat_t
+            sections.append(f'<section><h3>{nat_name}</h3>{_fig_html(figs[k])}</section>')
+
+    # ── Capítulo 7 — Síntese ─────────────────────────────────────────────────
+    sections.append(_chapter("CAP. 7", "Síntese"))
 
     # Tabela top naturezas
     if not d["nat_counts"].empty and d["total_periodo"] > 0:
@@ -2256,7 +2335,7 @@ def render_html(f: GlobalFilters, d: dict, figs: dict, insights: str) -> str:
             f'<tbody>{rows}</tbody></table></section>'
         )
 
-    # Insights
+    # Insights analíticos
     insights_clean = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', insights)
     insights_clean = re.sub(r'\*(.+?)\*', r'<em>\1</em>', insights_clean)
     insights_clean = insights_clean.replace("\n\n", "</p><p>").replace("\n", "<br>")
@@ -2334,6 +2413,7 @@ _FIG_DIMS: dict[str, tuple[int, int]] = {
     "como_conduta":             (1100, 480),
     "como_conduta_nat_heat":    (1100, 440),
     "logradouro_ranking":       (1100, 620),
+    "matriz_dia_mes":           (1300, 350),
 }
 
 
@@ -2598,6 +2678,34 @@ def _pdf_insights(pdf, text: str) -> None:
     pdf.ln(3)
 
 
+def _pdf_chapter_header(pdf, num: str, title: str) -> None:
+    """Faixa de capítulo — fundo azul escuro com número e título em branco."""
+    # Garante que o banner começa próximo ao topo de uma nova página quando
+    # já passamos de 2/3 da página anterior.
+    if pdf.get_y() > 200:
+        pdf.add_page()
+    y = pdf.get_y()
+    # Retângulo de fundo
+    pdf.set_fill_color(*_BLUE)
+    pdf.rect(15, y, 180, 12, style="F")
+    # Faixa dourada na base do banner
+    pdf.set_fill_color(*_GOLD)
+    pdf.rect(15, y + 12, 180, 1.5, style="F")
+    # Número do capítulo (à esquerda, tom dourado)
+    pdf.set_font("Helvetica", "", 7)
+    pdf.set_text_color(*_GOLD)
+    pdf.set_xy(18, y + 2)
+    pdf.cell(28, 4, num.upper())
+    # Título do capítulo (branco, bold)
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_text_color(*_WHITE)
+    pdf.set_xy(46, y + 3)
+    pdf.cell(140, 6, _safe_pdf_text(title))
+    pdf.set_text_color(*_BODY)
+    pdf.set_y(y + 16)
+    pdf.ln(2)
+
+
 def render_pdf(
     f: GlobalFilters,
     d: dict,
@@ -2637,17 +2745,28 @@ def render_pdf(
     import io
     import plotly.io as pio
 
+    # Ordem segue a estrutura de capítulos do HTML:
+    # Cap1-Resumo, Cap2-Séries, Cap3-Matrizes, Cap4-Epitâmetro, Cap5-Rankings,
+    # Cap6-Por indicador (hora_dia + hora_dm + calor), Cap7-Síntese (tabela/insights)
+    _hd_nat_keys = sorted(k for k in figs if k.startswith("hora_dia_nat_"))
+    _dm_nat_keys = sorted(k for k in figs if k.startswith("hora_dm_nat_"))
+    _cal_nat_keys = sorted(k for k in figs if k.startswith("calor_nat_"))
+    _per_ind_keys = _hd_nat_keys + _dm_nat_keys + _cal_nat_keys
+
     _BASE_ORDER = [
-        "serie_overview", "evol_anual",
-        "top_naturezas", "yoy", "ranking_dp",
-        "mapa_calor", "matriz", "matriz_dia_mes",
+        # Cap 1 — Resumo
+        "mapa_calor",
+        # Cap 2 — Séries Temporais
+        "serie_overview", "evol_anual", "top_naturezas", "yoy",
+        # Cap 3 — Matrizes (gerais; per-indicador inseridos logo abaixo)
+        "matriz", "matriz_dia_mes",
+        # Cap 4 — Epitâmetro
         "quando_periodo", "quando_dia_semana",
         "onde_tipo_local", "onde_local_periodo_heat",
         "como_conduta", "como_conduta_nat_heat",
-        "logradouro_ranking",
+        # Cap 5 — Rankings
+        "ranking_dp", "logradouro_ranking",
     ]
-    # Adiciona figuras por indicador após as gerais
-    _per_ind_keys = sorted(k for k in figs if "_nat_" in k)
     fig_order = _BASE_ORDER + _per_ind_keys
 
     total_steps = len(fig_order) + 3
@@ -2729,65 +2848,94 @@ def render_pdf(
 
     # Gráficos
     chart_titles = {
+        "mapa_calor":               "Mapa de Calor (Hotspot) - Densidade de Ocorrencias",
         "serie_overview":           "Tendencia e Evolucao Mensal por Natureza",
         "evol_anual":               "Comparativo Anual por Natureza",
         "top_naturezas":            "Ranking - Top 20 Naturezas Criminais",
         "yoy":                      "Comparacao com o Mesmo Periodo do Ano Anterior",
-        "ranking_dp":               "Ranking por Delegacia (DP) - Top 15",
-        "mapa_calor":               "Mapa de Calor (Hotspot) - Densidade de Ocorrencias",
-        "matriz":                   "Distribuicao por Dia da Semana x Faixa Horaria",
-        "matriz_dia_mes":           "Distribuicao por Dia do Mes x Faixa Horaria",
+        "matriz":                   "Dia da Semana x Faixa Horaria - Geral",
+        "matriz_dia_mes":           "Dia do Mes x Faixa Horaria - Geral",
         "quando_periodo":           "Quando? - Periodo do Dia",
         "quando_dia_semana":        "Quando? - Dia da Semana",
         "onde_tipo_local":          "Onde? - Tipo de Local (exceto Via Publica)",
         "onde_local_periodo_heat":  "Onde? - Local x Periodo do Dia",
         "como_conduta":             "Como? - Conduta Criminal (exceto Outros)",
         "como_conduta_nat_heat":    "Como? - Conduta x Natureza Criminal",
+        "ranking_dp":               "Ranking por Delegacia (DP)",
         "logradouro_ranking":       "Ranking de Logradouros - Top 20",
     }
-    # Títulos dinâmicos para figuras por indicador
     for key in _per_ind_keys:
         if key in figs:
             raw = figs[key].layout.title.text or key
             chart_titles[key] = _safe_pdf_text(raw)
 
-    _current_ind_slug = None  # controla quando mudamos de indicador
+    # Mapa de capítulos: chave → (num, titulo) do capítulo que o precede
+    _chapter_breaks: dict[str, tuple[str, str]] = {
+        "mapa_calor":      ("CAP. 1", "Resumo Executivo"),
+        "serie_overview":  ("CAP. 2", "Series Temporais"),
+        "matriz":          ("CAP. 3", "Matrizes Temporais"),
+        "quando_periodo":  ("CAP. 4", "Epitametro de Quintiliano"),
+        "ranking_dp":      ("CAP. 5", "Rankings Geograficos"),
+    }
+    # Cap 3 — per-indicador: cabeçalho de capítulo ao chegar no primeiro hora_dia
+    if _hd_nat_keys:
+        _chapter_breaks[_hd_nat_keys[0]] = ("CAP. 3", "Matrizes Temporais - por Indicador")
+    elif _dm_nat_keys:
+        _chapter_breaks[_dm_nat_keys[0]] = ("CAP. 3", "Matrizes Temporais - por Indicador")
+    # Cap 6 — mapa de calor por indicador
+    if _cal_nat_keys:
+        _chapter_breaks[_cal_nat_keys[0]] = ("CAP. 6", "Analise por Indicador - Mapa de Calor")
+
+    _current_section: str | None = None
     for key in fig_order:
         if key not in fig_pngs:
             continue
         is_calor_key = key == "mapa_calor" or key.startswith("calor_nat_")
 
-        # Cabeçalho de seção ao mudar de indicador
+        # Insere banner de capítulo quando a chave marca início de novo capítulo
+        if key in _chapter_breaks:
+            _num, _cap_title = _chapter_breaks[key]
+            if _current_section != _cap_title:
+                _current_section = _cap_title
+                if is_calor_key and key == "mapa_calor":
+                    pdf.add_page()  # mapa geral sempre em página própria
+                _pdf_chapter_header(pdf, _num, _cap_title)
+
+        # Subcabeçalho de natureza para figuras per-indicador
         if "_nat_" in key:
             slug = key.split("_nat_")[1]
-            if slug != _current_ind_slug:
-                _current_ind_slug = slug
-                # Título da seção do indicador
-                nat_titulo = ""
-                for prefix in ("calor", "hora_dia", "hora_dm"):
-                    k2 = f"{prefix}_nat_{slug}"
-                    if k2 in figs:
-                        raw_t = figs[k2].layout.title.text or ""
-                        nat_titulo = raw_t.split("—")[-1].strip() if "—" in raw_t else raw_t
-                        break
-                if nat_titulo:
-                    pdf.add_page()
-                    _pdf_section_title(pdf, _safe_pdf_text(f"Indicador: {nat_titulo}"))
-
-        if is_calor_key:
-            if "_nat_" not in key:  # mapa geral sempre em página própria
-                pdf.add_page()
-            _pdf_section_title(pdf, chart_titles.get(key, key))
+            raw_t = figs[key].layout.title.text or ""
+            nat_titulo = raw_t.split("—")[-1].strip() if "—" in raw_t else raw_t
+            if nat_titulo:
+                _pdf_section_title(pdf, _safe_pdf_text(nat_titulo))
         else:
             _fw, _fh = _FIG_DIMS.get(key, (1100, 460))
             est_mm = 180.0 * _fh / _fw
-            _pdf_section_title(pdf, chart_titles.get(key, key),
-                               min_remaining=min(est_mm + 16, 220))
+            _pdf_section_title(
+                pdf, chart_titles.get(key, key),
+                min_remaining=min(est_mm + 16, 220),
+            )
         _pdf_add_chart(pdf, fig_pngs[key])
+
+    # ── Cap 7 — Síntese ──────────────────────────────────────────────────────
+    pdf.add_page()
+    _pdf_chapter_header(pdf, "CAP. 7", "Sintese")
+
+    # KPI Via Pública (se disponível)
+    if d.get("total_subtraidos", 0) > 0:
+        n_vp = d.get("n_via_publica", 0)
+        total_sub = d.get("total_subtraidos", 1)
+        pct_vp = n_vp / total_sub * 100
+        _pdf_section_title(pdf, "Onde? - Via Publica (destaque)")
+        _pdf_kpi_row(pdf, [
+            ("Via Publica",             f"{n_vp:,}".replace(",", "."), "subtraidos em Via Publica"),
+            ("% do Total Subtraidos",   f"{pct_vp:.1f}%",             "proporcao Via Publica"),
+            ("Demais Locais",           f"{int(total_sub - n_vp):,}".replace(",", "."), "outros locais"),
+            ("Total Subtraidos",        f"{total_sub:,}".replace(",", "."), "cel. + veic. + obj."),
+        ], delta=0)
 
     # Tabela top naturezas
     if not d["nat_counts"].empty and d["total_periodo"] > 0:
-        pdf.add_page()
         _pdf_section_title(pdf, "Tabela de Naturezas Criminais - Top 20")
         headers = ["#", "Natureza", "Ocorrencias", "% do Total"]
         col_widths = [10.0, 110.0, 34.0, 26.0]
@@ -2804,7 +2952,7 @@ def render_pdf(
 
     # Insights
     pdf.add_page()
-    _pdf_section_title(pdf, "")   # espaço antes dos insights
+    _pdf_section_title(pdf, "")
     _pdf_insights(pdf, insights)
 
     _progress("Finalizando...")
