@@ -962,3 +962,236 @@ A figura `logradouro_ranking` simplesmente não é gerada no `build_figures()` q
 - **Painel duplo `make_subplots`:** `legendgroup=natureza` + `showlegend=False` no segundo trace de cada natureza evita entradas duplicadas na legenda compartilhada.
 - **Spline em dados mensais:** `line_shape="spline"` com `smoothing=1.3` cria curvatura visual mesmo em pontos mensais espaçados — melhora a percepção de tendência sem alterar os dados.
 
+---
+
+## Sessão 2026-05-26
+
+**Autor:** Irai M Carneiro Nt (Sgt PM, 2ª CIPM) + Claude Sonnet 4.6
+
+> **Convenção de rodadas:** cada interação com mudança de código ou configuração recebe um identificador `AAAA-MM-DD-RNN` (ex.: `2026-05-26-R01`). Rodadas incrementam sequencialmente por dia; a contagem reinicia a cada nova data.
+
+---
+
+### `2026-05-26-R01` — Execução local do app
+
+**Contexto.** Primeira execução local após clonagem do repositório.
+
+**Procedimento.**
+- Python 3.13 instalado via Microsoft Store (`python.exe` disponível no PATH do Windows).
+- `streamlit` não estava no PATH do bash; resolvido executando via módulo:
+  ```bash
+  python -m streamlit run app/Home.py
+  ```
+- App subiu em `http://localhost:8501` (Uvicorn 0.0.0.0:8501).
+
+**Dependências verificadas.** Streamlit 1.57.0, google-genai 2.2.0, Plotly 6.7.0 (Plotly.js 3.5.0 embutido).
+
+---
+
+### `2026-05-26-R02` — Gemini API indisponível na aba Relatório
+
+**Sintoma.** Painel "Status das dependências" da aba Relatório exibia `Gemini API — ` (traço) em vez de `✅ OK`. Insights de IA não eram gerados.
+
+**Diagnóstico.**
+- `google-genai 2.2.0` instalado corretamente; `from google import genai` importava sem erro.
+- Não existia `.streamlit/secrets.toml` — `st.secrets.get("GOOGLE_API_KEY", "")` retornava string vazia.
+- `os.environ.get("GOOGLE_API_KEY")` também vazia.
+- Resultado: `_gemini_key = False` → `_gemini_active = False`.
+
+**Fix.** Criado `.streamlit/secrets.toml` com a chave fornecida pelo usuário:
+```toml
+GOOGLE_API_KEY = "<chave>"
+```
+
+**Verificações.**
+- `.gitignore` já continha `.streamlit/secrets.toml` — chave não vaza para o repositório.
+- Após reiniciar o Streamlit, painel exibe `Gemini API ✅ OK`.
+- Insights são gerados via `gemini-2.5-flash-lite` (fallback automático para `gemini-2.0-flash` e `gemini-2.5-flash` caso o modelo preferido esteja indisponível).
+
+**Heurística.** O arquivo `secrets.toml` é obrigatório em dev local; no Streamlit Cloud, as secrets são configuradas pelo painel web e não requerem o arquivo.
+
+---
+
+### `2026-05-26-R03` — Gráficos corrompidos no relatório HTML exportado
+
+**Sintoma.** Arquivo `relatorio_dp10102_202601_a_202603.html` aberto no navegador mostrava gráficos visualmente inconsistentes com a aba **Gráficos** do app.
+
+**Diagnóstico.**
+
+Inspeção do HTML via Python confirmou:
+- 19 divs Plotly presentes com dados válidos — gráficos não eram brancos.
+- CDN `https://cdn.plot.ly/plotly-3.5.0.min.js` acessível (HTTP 200, 4,8 MB).
+- Problema era **divergência de estilo/tipo de gráfico** entre `build_figures()` e `3_Graficos.py`.
+
+| Figura | `build_figures()` (antes) | `3_Graficos.py` (referência) |
+|---|---|---|
+| `serie_overview` | Subplot área+linha (2 painéis) | `px.bar` empilhado por natureza por mês |
+| `top_naturezas` | Barra horizontal com escala YlOrRd contínua (sem ano) | `px.bar` empilhado por **ano**, colorscale Viridis |
+| `quando_periodo` | `px.bar` empilhado por natureza quando `NATUREZA_APURADA` presente | `go.Bar` com cor fixa por período (Madrugada/Manhã/Tarde/Noite) |
+| `quando_dia_semana` | `px.bar` empilhado por natureza quando `NATUREZA_APURADA` presente | `go.Bar` com azul/vermelho por dia (vermelho = fim de semana) |
+
+**Causa-raiz.** `build_figures()` tinha um caminho alternativo (`if _has_nat_per/dia`) que empilhava por natureza ao detectar a coluna `NATUREZA_APURADA` no DataFrame filtrado — coluna sempre presente nos dados de `mhd_f`, portanto o branch "sem natureza" nunca era atingido. O resultado visual era diferente do esperado pelo usuário.
+
+**Fix — `app/lib/report.py`.**
+
+1. **`serie_overview`** — substituído o subplot `make_subplots` por `px.bar` com `barmode="stack"` e `color="NATUREZA_APURADA"`, idêntico ao da aba Gráficos.
+
+2. **`top_naturezas`** — substituída a barra de cor contínua (YlOrRd) por barra empilhada por ano com colorscale Viridis, replicando exatamente a lógica de `3_Graficos.py`:
+   ```python
+   stops = [i / (len(anos) - 1) for i in range(len(anos))]
+   paleta_ano = px.colors.sample_colorscale("Viridis", stops)
+   color_map_ano = dict(zip(anos_ord, paleta_ano))
+   fig = px.bar(..., color="ANO", color_discrete_map=color_map_ano, barmode="stack")
+   ```
+
+3. **`quando_periodo`** — removido o branch `if _has_nat_per / else`. Sempre usa `go.Bar` com cores fixas por período:
+   - De Madrugada → `#1e3a5f`
+   - Pela Manhã → `#f59e0b`
+   - A Tarde → `#ef4444`
+   - A Noite → `#6d28d9`
+
+4. **`quando_dia_semana`** — removido o branch `if _has_nat_dia / else`. Sempre usa `go.Bar` com `#dc2626` para domingo (1) e sábado (7), `#3b82f6` para demais dias.
+
+**Resultado.** Gráficos do HTML exportado agora são visualmente idênticos aos da aba Gráficos para todas as quatro figuras corrigidas.
+
+**Arquivos modificados.**
+
+| Arquivo | Descrição |
+|---|---|
+| `.streamlit/secrets.toml` | Criado (gitignored) — chave GOOGLE_API_KEY para Gemini |
+| `app/lib/report.py` | `build_figures()`: 4 figuras alinhadas com `3_Graficos.py` |
+
+---
+
+### `2026-05-26-R04` — Relatório HTML: cobertura completa de todas as abas
+
+**Demanda.** O relatório HTML exportado deve contemplar TODOS os elementos de TODAS as abas (Home, Séries Temporais, Gráficos e Rankings) exatamente como são gerados; mapas devem vir após todos os KPIs e gráficos; análise de texto deve ser o último elemento.
+
+**Mudanças em `app/lib/report.py`.**
+
+`gather()` — novos campos no dict retornado:
+
+| Campo | Descrição |
+|---|---|
+| `top5_nats` | Lista das 5 maiores naturezas por volume no período filtrado |
+| `serie_full_nat` | Série completa filtrada só por natureza (sem corte de data_ini) — usada para cálculo YoY nos gauges |
+| `stl_ts` | Série mensal agregada até `data_fim` sem corte inicial — alimenta decomposição STL |
+| `mensal_top5` | `mensal` filtrado ao top-5, com agrupamento em décadas quando `dia_mes` disponível |
+
+`build_figures()` — novas figuras:
+
+| Chave | Descrição |
+|---|---|
+| `evolucao_mensal` | Linha+marcadores (spline) para top-5 naturezas + linhas de tendência pontilhadas via `np.polyfit` — igual à aba Séries Temporais |
+| `stl_decomp` | Decomposição STL (observado/tendência/sazonalidade/resíduo) quando há ≥ 24 meses; inclui vrect do período selecionado |
+| `gauge_yoy_{slug}` | Um gauge por natureza (ou top-5 fallback) replicando exatamente o `_gauge()` de `3_Graficos.py` |
+
+`render_html()` — nova estrutura de capítulos:
+
+| Cap. | Conteúdo |
+|---|---|
+| 1 | KPIs (Home) |
+| 2 | Evolução Mensal linha + STL + Matrizes Hora×Dia (geral + por indicador) + Matrizes Dia×Mês |
+| 3 | Gauges YoY + Evolução empilhada + Comparativo anual + Ranking Top-20 |
+| 4 | Quando? (Período do dia + Dia da semana) |
+| 5 | Onde? (Via Pública KPI + Tipo de local + Local×Período) |
+| 6 | Como? (Conduta + Conduta×Natureza) |
+| 7 | Rankings (DP + YoY + Logradouros) |
+| **8** | **MAPAS** (calor geral + calor por indicador — depois de todos os gráficos) |
+| 9 | Síntese: tabela Top-20 + Insights analíticos (último elemento) |
+
+**Heurística adicionada.** Mapas Plotly density_mapbox são pesados e devem vir sempre por último no HTML para não bloquear a renderização dos gráficos textuais.
+
+---
+
+### `2026-05-26-R05` — Convenção de registro automático no DEV_LOG
+
+**Decisão.** A partir desta rodada, toda interação com mudança de código, configuração ou comportamento deve ser registrada automaticamente no `docs/DEV_LOG.md` ao final da execução, sem necessidade de solicitação explícita do usuário. Formato: `AAAA-MM-DD-RNN` incrementando por dia.
+
+---
+
+### `2026-05-26-R06` — Limpeza de entrada duplicada no DEV_LOG
+
+**Fix.** Remoção da entrada duplicada `2026-05-26-R03` que havia sido inserida erroneamente ao final do arquivo após R05 (artefato de compressão de contexto). Nenhuma alteração de código funcional.
+
+---
+
+### `2026-05-26-R07` — Correção de 4 problemas no relatório HTML exportado
+
+**Problemas corrigidos em `app/lib/report.py`:**
+
+1. **Matriz Hora × Dia invertida** — pivot em `_matriz_hora_dia()` estava com DIA como index (Y) e PERIODO como colunas (X), contrário à aba de referência. Corrigido: PERIODO no Y, DIA no X. Passa `pivot.values` + listas x/y explícitas.
+
+2. **Matriz Dia × Mês vazia** — `isinstance(c, (int, float))` não captura `numpy.int64`, tornando `dias_cols` vazia e `pivot.values` com shape `(4, 0)`. Corrigido: usa `sorted(pivot.columns, key=int)` diretamente.
+
+3. **Legendas cortadas em todos os gráficos de barras** — margem `b=10px` insuficiente para legendas posicionadas em `y=-0.12` a `-0.28` (coordenadas paper). Corrigido: b aumentado para 80–140px conforme `y` de cada legenda.
+
+4. **Ranking DP em branco** — `autorange="reversed"` + `categoryorder="array"` conflitam no HTML estático do Plotly 6.x e impedem a renderização. Corrigido: removido `autorange`, categoria passada em ordem invertida (`_order_des_rev`) para que o maior DP apareça no topo sem precisar inverter o eixo.
+
+**Heurística adicionada.** No HTML exportado, `autorange="reversed"` é incompatível com `categoryorder="array"`. Sempre usar lista de categorias invertida + sem autorange para barras horizontais no relatório.
+
+---
+
+### `2026-05-26-R08` — Correção de legends, ranking DP e gauges; geração do relatório 14ª DP
+
+**Problemas corrigidos em `app/lib/report.py`:**
+
+1. **Legends erradas em caps 3–7** — colunas `pd.Categorical` serializadas como `bdata` (códigos inteiros) no Plotly 6.x, fazendo o trace name desaparecer. Corrigido: `.astype(str)` antes de passar para `px.bar`/`px.line` em `serie_overview`, `top_naturezas`, `evol_anual`, `evolucao_mensal`, `ranking_dp`, `logradouro_ranking`.
+
+2. **Ranking DP persistentemente em branco** — `pd.Categorical` no eixo y combinado com `autorange="reversed"` impede a renderização no HTML estático. Corrigido: string pura + `category_orders` ascendente + sem autorange.
+
+3. **Labels cortados caps 4–6** — `l=10` insuficiente para nomes longos em barras horizontais (`quando_periodo`, `onde_tipo_local`, `como_conduta`, heatmaps). Corrigido: `l=140–260` conforme comprimento máximo dos rótulos.
+
+4. **Gauges desalinhados (cap 3)** — sem `domain` fixo, cada gauge reposicionava o arco individualmente. Corrigido: `domain={"x":[0,1],"y":[0,1]}` + container flex com `height:260px` uniforme.
+
+5. **`top_naturezas`** — removido `autorange="reversed"`, adicionado `l=260` para nomes de naturezas.
+
+**Relatório gerado:** 14ª DP (Pinheiros), FURTO DE VEÍCULO + ROUBO DE VEÍCULO, Jan–Mar 2026. Arquivo: `relatorio_14dp_furto_roubo_veiculo_v1.html`.
+
+**Heurística adicionada.** Plotly 6.x serializa qualquer coluna `pd.Categorical` como `bdata` (inteiros), corrompendo nomes de traces e categorias. No relatório HTML, sempre converter colunas usadas como `color=` ou `y=` para `str` antes de passar ao Plotly.
+
+---
+
+### `2026-05-26-R09` — Ordenação de barras, margem bottom, camada DP nos mapas, Dia×Mês 31 dias
+
+**Problemas corrigidos em `app/lib/report.py`:**
+
+1. **Ordenação incorreta em todos os gráficos de barras horizontais** — `category_orders` em `px.bar` do Plotly 6.x NÃO gera `categoryarray` no JSON do HTML estático. Corrigido em **todos**: `ranking_dp`, `yoy`, `quando_periodo`, `onde_tipo_local`, `como_conduta`, `logradouro_ranking` — substituído por `fig.update_layout(yaxis=dict(categoryorder="array", categoryarray=[...]))` explícito. Para `go.Bar` com único trace, idem.
+
+2. **Margem right insuficiente** — texto `textposition="outside"` extrapolava. Corrigido: `r=200` em todos os gráficos horizontais com texto fora das barras.
+
+3. **DP do recorte não ficava no topo** — `_order_des_rev` colocava a DP na base. Corrigido: DP selecionada é o **último** elemento da lista (= topo do gráfico horizontal no Plotly).
+
+4. **Camada DP nos mapas** — nova função `_dp_outline_trace(dp_cod)` extrai o polígono do `DP.json` e retorna `go.Scattermapbox` com contorno azul. Adicionado em `_build_choro_figure`, `_build_pontos_figure`, `_build_calor_figure` e mapas por indicador.
+
+5. **Dia×Mês — todos os 31 dias** — `_matriz_dia_mes` agora faz `pivot.reindex(columns=range(1,32), fill_value=0)`, garantindo todos os dias mesmo sem ocorrências.
+
+**Relatório gerado:** 14ª DP (Pinheiros), FURTO DE VEÍCULO + ROUBO DE VEÍCULO, a partir de 01/JAN/2026. Arquivo: `relatorio_14dp_v9.html`.
+
+**Heurística consolidada.** `category_orders` em `px.bar` Plotly 6.x → ignorado no HTML estático. Sempre usar `update_layout(yaxis=dict(categoryorder="array", categoryarray=[...]))`. Lista ascendente (último = topo) + sem `autorange="reversed"`.
+
+---
+
+### `2026-05-26-R10` — Destaque da barra DP e legenda inferior nos mapas
+
+**Problemas corrigidos em `app/lib/report.py`:**
+
+1. **Rect "recorte ativo" não abraçava a barra** — `add_shape` com `y0=y1=_pinned_des` (mesmo valor) gerava rect de altura zero. Com `categoryorder="array"`, a DP pinada é sempre o último elemento da lista (índice `N-1`). Corrigido: `y0=_pinned_idx - 0.5, y1=_pinned_idx + 0.5` usando índice numérico; mesma referência na `add_annotation`.
+
+2. **Legenda dos mapas posicionada fora do frame** — mapas choroplético, pontos, calor geral e calor por indicador não tinham legenda explícita (ou tinham `y=-0.15`, abaixo do frame). Corrigido: `legend=dict(orientation="h", yanchor="bottom", y=0.01, x=0.01, bgcolor="rgba(255,255,255,0.85)")` em todos os builders de mapa, colocando a legenda dentro do frame na base.
+
+**Relatório gerado:** `relatorio_14dp_v10.html`.
+
+---
+
+### `2026-05-26-R11` — Destaque de barra com borda azul + centralização dos mapas no polígono DP
+
+**Problemas corrigidos em `app/lib/report.py`:**
+
+1. **Destaque "recorte ativo" — visual conforme referência** — substituído por dois shapes sobrepostos: (a) `fillcolor="rgba(21,101,192,0.08)"` sem borda para o fundo levemente azulado; (b) `line=dict(color="#1565C0", width=2.5)` com `fillcolor` transparente no `layer="above"` para a borda azul ao redor da barra. Badge "★ recorte" reposicionado para `x=1, xanchor="left"` (à direita da área do gráfico, fora da barra), conforme imagem de referência.
+
+2. **Centralização dos mapas no polígono DP** — `_build_pontos_figure` e `_build_choro_figure` não aplicavam `zoom+1` quando um DP estava selecionado. Corrigido: ambos agora fazem `zoom = min(zoom+1, 15)` quando `filtros.dp_cod` está definido, consistente com `_build_calor_figure` e mapas por indicador.
+
+**Relatório gerado:** `relatorio_14dp_v11.html`.
+
+---
