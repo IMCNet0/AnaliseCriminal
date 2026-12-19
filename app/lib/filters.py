@@ -109,12 +109,13 @@ class GlobalFilters:
             s = pd.to_datetime(df["DATA"], errors="coerce")
             return s.between(d_ini, d_fim)
         if {"ANO", "MES"}.issubset(df.columns):
-            s = pd.to_datetime(
-                df["ANO"].astype("Int64").astype("string") + "-"
-                + df["MES"].astype("Int64").astype("string").str.zfill(2) + "-01",
-                errors="coerce",
-            )
-            return s.between(d_ini, d_fim)
+            # Comparação numérica (ano*12 + mês) equivalente a testar o dia 1º
+            # de cada mês. Montar datas via texto criava milhões de strings.
+            mes = pd.to_numeric(df["MES"], errors="coerce").astype("float64")
+            ym = pd.to_numeric(df["ANO"], errors="coerce").astype("float64") * 12 + mes
+            ini = d_ini.year * 12 + d_ini.month + (1 if d_ini.day > 1 else 0)
+            fim = d_fim.year * 12 + d_fim.month
+            return ym.between(ini, fim) & mes.between(1, 12)
         if "ANO" in df.columns:
             return df["ANO"].between(self.data_ini.year, self.data_fim.year)
         return pd.Series(True, index=df.index)

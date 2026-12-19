@@ -69,6 +69,54 @@ def _safe_read(path: Path, **kwargs) -> pd.DataFrame:
     return pd.read_parquet(path, engine="pyarrow", **kwargs)
 
 
+def _read_categorico(path: Path, columns: list[str],
+                     text_cols: list[str]) -> pd.DataFrame:
+    """Lê um parquet grande mantendo as colunas de texto como ``category``.
+
+    O texto nunca é expandido linha a linha: cada valor distinto existe uma
+    única vez na memória. Essencial para caber no ~1 GB do Streamlit Cloud.
+    """
+    if not path.exists():
+        return pd.DataFrame()
+    import pyarrow.parquet as pq
+
+    existentes = set(pq.read_schema(path).names)
+    cols = [c for c in columns if c in existentes]
+    table = pq.read_table(
+        path, columns=cols,
+        read_dictionary=[c for c in text_cols if c in existentes],
+    )
+    # ignore_metadata: sem isso o pandas reconverteria category → string.
+    df = table.unify_dictionaries().to_pandas(ignore_metadata=True)
+    for c in text_cols:
+        if c in df.columns:
+            df[c] = _map_categorias(df[c], lambda x: x)
+    return df
+
+
+def _map_categorias(s: pd.Series, fn, nulo: Optional[str] = None) -> pd.Series:
+    """Aplica ``fn`` a cada CATEGORIA (não a cada linha) e funde repetidas.
+
+    ``fn`` pode devolver None para anular o valor. ``nulo`` é o rótulo dado
+    às linhas nulas; se None, elas continuam nulas.
+    """
+    import numpy as np
+
+    s = s.astype("category")
+    novas = [fn(str(c)) for c in s.cat.categories]
+    validas = sorted({c for c in novas if c is not None} | ({nulo} if nulo else set()))
+    pos = {c: i for i, c in enumerate(validas)}
+    # Última posição da tabela atende o código -1 (linha nula).
+    de_para = np.array(
+        [pos[c] if c is not None else -1 for c in novas]
+        + [pos[nulo] if nulo else -1], dtype="int32",
+    )
+    return pd.Series(
+        pd.Categorical.from_codes(de_para[s.cat.codes.to_numpy()], categories=validas),
+        index=s.index, name=s.name,
+    )
+
+
 # ============================================================================
 # SP-Capital — derivação dos DpGeoCods da Capital a partir do DP.json
 # ============================================================================
@@ -369,35 +417,51 @@ def por_objetos() -> pd.DataFrame:
     return _safe_read(AGG / "por_objetos.parquet")
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+# cache_resource (e não cache_data): são ~4,7 milhões de linhas, e cache_data
+# guardaria uma cópia serializada e criaria outra a cada rerun/sessão.
+# O objeto é COMPARTILHADO: quem consome deve filtrar/copiar, nunca alterar.
+@st.cache_resource(show_spinner=False, ttl=3600)
 def por_bairro_subtraidos() -> pd.DataFrame:
-    """Agregado de subtraídos por bairro (sem spatial join) em SP-Capital.
+    """Agregado de subtraídos por logradouro/bairro em SP-Capital.
 
-    Colunas: FONTE · ANO · MES · BAIRRO · RUBRICA · N
-    FONTE ∈ {"CELULARES", "VEICULOS", "OBJETOS"}
-    Retorna DataFrame vazio enquanto o arquivo não existir.
+    Colunas: FONTE · ANO · MES · LOGRADOURO · BAIRRO · RUBRICA · N
+    FONTE ∈ {"CELULARES", "VEICULOS", "OBJETOS"}. Texto em ``category``.
+    Linhas sem LOGRADOURO são descartadas (nenhuma página as utiliza).
+    Retorna DataFrame vazio enquanto o arquivo não existir. NÃO ALTERAR.
     """
-    return _safe_read(AGG / "por_bairro_subtraidos.parquet")
+    df = _read_categorico(
+        AGG / "por_bairro_subtraidos.parquet",
+        columns=["FONTE", "ANO", "MES", "LOGRADOURO", "BAIRRO", "RUBRICA", "N"],
+        text_cols=["FONTE", "LOGRADOURO", "BAIRRO", "RUBRICA"],
+    )
+    if df.empty or "LOGRADOURO" not in df.columns:
+        return df
+    return df[df["LOGRADOURO"].notna()].reset_index(drop=True)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_resource(show_spinner=False, ttl=3600)
 def logradouro_ranking() -> pd.DataFrame:
     """Subtraídos agrupados por LOGRADOURO + BAIRRO + RUBRICA + FONTE.
 
     Fonte: por_bairro_subtraidos.parquet (celulares, veículos e objetos).
     Não contém DpGeoCod — o filtro geográfico disponível é por BAIRRO.
-    Linhas com LOGRADOURO nulo são descartadas.
+    Linhas com LOGRADOURO nulo ou inválido são descartadas. NÃO ALTERAR.
     """
-    df = _safe_read(AGG / "por_bairro_subtraidos.parquet")
-    if df.empty:
-        return df
-    df = df.dropna(subset=["LOGRADOURO"])
-    df["LOGRADOURO"] = df["LOGRADOURO"].astype(str).str.strip().str.upper()
-    df["BAIRRO"] = df["BAIRRO"].astype(str).str.strip().str.title()
-    # Remove entradas claramente inválidas (datas gravadas no campo errado, vazios)
-    df = df[df["LOGRADOURO"].str.len() >= 3]
-    df = df[~df["LOGRADOURO"].str.match(r"^\d{4}-\d{2}-\d{2}")]
-    return df
+    import re
+
+    base = por_bairro_subtraidos()
+    if base.empty or "LOGRADOURO" not in base.columns:
+        return pd.DataFrame()
+
+    def _logradouro(x: str) -> Optional[str]:
+        x = x.strip().upper()
+        # Descarta vazios e datas gravadas no campo errado
+        return None if len(x) < 3 or re.match(r"\d{4}-\d{2}-\d{2}", x) else x
+
+    logr = _map_categorias(base["LOGRADOURO"], _logradouro)
+    bairro = _map_categorias(base["BAIRRO"], lambda x: x.strip().title(), nulo="<Na>")
+    df = base.assign(LOGRADOURO=logr, BAIRRO=bairro)
+    return df[df["LOGRADOURO"].notna()]
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -408,24 +472,31 @@ def subtraidos_tipolocal_periodo() -> pd.DataFrame:
     Colunas: ANO · MES · DpGeoCod · DESCR_TIPOLOCAL · DESCR_PERIODO · N
     Devolve DataFrame vazio se todos os arquivos de subtraídos estiverem ausentes.
     """
+    def _rotulo(x: str) -> Optional[str]:
+        x = x.strip().title()
+        return {"Em Hora Incerta": "Hora Incerta", "Nan": None, "": None}.get(x, x)
+
+    texto = ["DpGeoCod", "DESCR_TIPOLOCAL", "DESCR_PERIODO"]
     frames = []
-    for df in (por_celulares(), por_veiculos(), por_objetos()):
+    for nome in ("por_celulares", "por_veiculos", "por_objetos"):
+        df = _read_categorico(AGG / f"{nome}.parquet",
+                              columns=["ANO", "MES", *texto, "N"], text_cols=texto)
         if df.empty:
             continue
-        keep = [c for c in ["ANO", "MES", "DpGeoCod", "DESCR_TIPOLOCAL", "DESCR_PERIODO", "N"]
-                if c in df.columns]
-        frames.append(df[keep])
+        for col in ("DESCR_TIPOLOCAL", "DESCR_PERIODO"):
+            if col in df.columns:
+                df[col] = _map_categorias(df[col], _rotulo, nulo="None")
+        # Agrega arquivo a arquivo: o concat recebe só o resultado reduzido.
+        grp = [c for c in ["ANO", "MES", *texto] if c in df.columns]
+        parcial = df.groupby(grp, as_index=False, observed=True, dropna=False)["N"].sum()
+        for col in texto:
+            if col in parcial.columns:
+                parcial[col] = parcial[col].astype(object)
+        frames.append(parcial)
     if not frames:
         return pd.DataFrame()
     out = pd.concat(frames, ignore_index=True)
-    for col in ("DESCR_TIPOLOCAL", "DESCR_PERIODO"):
-        if col in out.columns:
-            out[col] = out[col].astype(str).str.strip().str.title()
-            out[col] = out[col].replace(
-                {"Em Hora Incerta": "Hora Incerta", "Nan": None, "": None}
-            )
-    grp = [c for c in ["ANO", "MES", "DpGeoCod", "DESCR_TIPOLOCAL", "DESCR_PERIODO"]
-           if c in out.columns]
+    grp = [c for c in ["ANO", "MES", *texto] if c in out.columns]
     return out.groupby(grp, as_index=False, observed=True, dropna=False)["N"].sum()
 
 

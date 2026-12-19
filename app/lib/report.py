@@ -1786,16 +1786,18 @@ def build_figures(d: dict, calor_radius: int = 12, calor_opacity: float = 0.75) 
         _rub_col = "RUBRICA" if "RUBRICA" in _log_f.columns else None
         if _rub_col:
             _top5_rub = (
-                _log_f.groupby("RUBRICA")["N"].sum()
+                _log_f.groupby("RUBRICA", observed=True)["N"].sum()
                 .nlargest(5).index.tolist()
             )
             _log_f = _log_f.copy()
-            _log_f["RUBRICA"] = _log_f["RUBRICA"].where(
+            _log_f["RUBRICA"] = _log_f["RUBRICA"].astype(object).where(
                 _log_f["RUBRICA"].isin(_top5_rub), other="Outros"
             )
             _log_agg = _log_f.groupby(["LOGRADOURO", "BAIRRO", "RUBRICA"], as_index=False, observed=True)["N"].sum()
         else:
-            _log_agg = _log_f.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()
+            _log_agg = _log_f.groupby(["LOGRADOURO", "BAIRRO"], as_index=False, observed=True)["N"].sum()
+        # já agregado: volta de category para texto comum
+        _log_agg = _log_agg.astype({"LOGRADOURO": object, "BAIRRO": object})
         _top_log = (
             _log_agg.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()
             .sort_values("N", ascending=False).head(20)
