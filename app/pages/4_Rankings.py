@@ -269,6 +269,8 @@ else:
         log_agg = (
             df_log_f.groupby(["LOGRADOURO", "BAIRRO", "RUBRICA"],
                               as_index=False, observed=True)["N"].sum()
+            # já agregado: volta de category para texto comum
+            .astype({"LOGRADOURO": object, "BAIRRO": object, "RUBRICA": object})
         )
         top_log_totais = (
             log_agg.groupby(["LOGRADOURO", "BAIRRO"], as_index=False)["N"].sum()

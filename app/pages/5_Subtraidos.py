@@ -40,6 +40,11 @@ RUBRICA_LABEL = {
 def _mask_rubrica(df: pd.DataFrame, sel: list[str]) -> pd.Series:
     if not sel or "RUBRICA" not in df.columns:
         return pd.Series(True, index=df.index)
+    if isinstance(df["RUBRICA"].dtype, pd.CategoricalDtype):
+        # Testa só as categorias distintas, não cada uma das linhas
+        cats = df["RUBRICA"].cat.categories
+        ok = [c for c in cats if str(c).upper().strip().startswith(tuple(sel))]
+        return df["RUBRICA"].isin(ok)
     col = df["RUBRICA"].astype("string").str.upper().str.strip()
     mask = pd.Series(False, index=df.index)
     for s in sel:
@@ -101,7 +106,7 @@ def _bairro_chart(df_all: pd.DataFrame, fonte: str,
     if df_all.empty:
         st.info("Agregado de logradouros ainda não gerado. Rode `python pipeline/aggregate_subtraidos.py`.")
         return
-    sub = df_all[df_all["FONTE"] == fonte].copy()
+    sub = df_all[df_all["FONTE"] == fonte]
     if sub.empty:
         return
     mask = f_filters.mask_date(sub)
@@ -116,7 +121,7 @@ def _bairro_chart(df_all: pd.DataFrame, fonte: str,
     group_col = "LOGRADOURO" if has_logr else "BAIRRO"
 
     # Filtra nulos/NA antes de agrupar
-    sub = sub[sub[group_col].notna() & (sub[group_col].astype(str) != "<NA>") & (sub[group_col].astype(str) != "")]
+    sub = sub[sub[group_col].notna() & ~sub[group_col].isin(["<NA>", ""])]
 
     if has_logr:
         # Agrega por logradouro; pega o bairro mais frequente como contexto
@@ -127,8 +132,10 @@ def _bairro_chart(df_all: pd.DataFrame, fonte: str,
             .sort_values("N", ascending=False)
             .drop_duplicates("LOGRADOURO")[["LOGRADOURO", "BAIRRO"]]
         )
+        # Já agregado: volta de category para texto comum antes de concatenar
+        agg["LOGRADOURO"] = agg["LOGRADOURO"].astype(object)
+        bairro_ctx = bairro_ctx.astype({"LOGRADOURO": object, "BAIRRO": object})
         agg = agg.merge(bairro_ctx, on="LOGRADOURO", how="left")
-        bairro_col = agg["BAIRRO"].fillna("").astype(str)
         agg["Logradouro"] = agg["LOGRADOURO"] + agg.apply(
             lambda r: f" ({r['BAIRRO']})" if not pd.isna(r["BAIRRO"]) and str(r["BAIRRO"]).strip() not in ("", "<NA>") else "", axis=1
         )
